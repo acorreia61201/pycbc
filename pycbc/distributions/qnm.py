@@ -15,18 +15,20 @@
 
 import logging
 import re
+
 import numpy
 
 import pycbc
-from pycbc import conversions, boundaries
+from pycbc import boundaries, conversions
 
-from . import uniform, bounded
+from . import bounded, uniform
 
-logger = logging.getLogger('pycbc.distributions.qnm')
+logger = logging.getLogger(__name__)
 
 
 class UniformF0Tau(uniform.Uniform):
-    """A distribution uniform in QNM frequency and damping time.
+    """
+    A distribution uniform in QNM frequency and damping time.
 
     Constraints may be placed to exclude frequencies and damping times
     corresponding to specific masses and spins.
@@ -65,7 +67,6 @@ class UniformF0Tau(uniform.Uniform):
 
     Examples
     --------
-
     Create a distribution:
 
     >>> dist = UniformF0Tau(f0=(10., 2048.), tau=(1e-4,1e-2))
@@ -103,11 +104,19 @@ class UniformF0Tau(uniform.Uniform):
 
     """
 
-    name = 'uniform_f0_tau'
+    name = "uniform_f0_tau"
 
-    def __init__(self, f0=None, tau=None, final_mass=None, final_spin=None,
-                 rdfreq='f0', damping_time='tau', norm_tolerance=1e-3,
-                 norm_seed=0):
+    def __init__(
+        self,
+        f0=None,
+        tau=None,
+        final_mass=None,
+        final_spin=None,
+        rdfreq="f0",
+        damping_time="tau",
+        norm_tolerance=1e-3,
+        norm_seed=0,
+    ):
         if f0 is None:
             raise ValueError("must provide a range for f0")
         if tau is None:
@@ -115,36 +124,40 @@ class UniformF0Tau(uniform.Uniform):
         self.rdfreq = rdfreq
         self.damping_time = damping_time
         parent_args = {rdfreq: f0, damping_time: tau}
-        super(UniformF0Tau, self).__init__(**parent_args)
+        super().__init__(**parent_args)
         if final_mass is None:
-            final_mass = (0., numpy.inf)
+            final_mass = (0.0, numpy.inf)
         if final_spin is None:
             final_spin = (-0.996, 0.996)
         self.final_mass_bounds = boundaries.Bounds(
-            min_bound=final_mass[0], max_bound=final_mass[1])
+            min_bound=final_mass[0], max_bound=final_mass[1]
+        )
         self.final_spin_bounds = boundaries.Bounds(
-            min_bound=final_spin[0], max_bound=final_spin[1])
+            min_bound=final_spin[0], max_bound=final_spin[1]
+        )
         # Re-normalize to account for cuts: we'll do this by just sampling
         # a large number of spaces f0 taus, and seeing how many are in the
         # desired range.
         # perseve the current random state
         s = numpy.random.get_state()
         numpy.random.seed(norm_seed)
-        nsamples = int(1./norm_tolerance**2)
-        draws = super(UniformF0Tau, self).rvs(size=nsamples)
+        nsamples = int(1.0 / norm_tolerance**2)
+        draws = super().rvs(size=nsamples)
         # reset the random state
         numpy.random.set_state(s)
         num_in = self._constraints(draws).sum()
         # if num_in is 0, than the requested tolerance is too large
         if num_in == 0:
-            raise ValueError("the normalization is < then the norm_tolerance; "
-                             "try again with a smaller nrom_tolerance")
+            raise ValueError(
+                "the normalization is < then the norm_tolerance; "
+                "try again with a smaller nrom_tolerance"
+            )
         self._lognorm += numpy.log(num_in) - numpy.log(nsamples)
         self._norm = numpy.exp(self._lognorm)
 
     def contains(self, params):
-        isin = super(UniformF0Tau, self).contains(params)
-        if not getattr(isin, 'ndim', 0):
+        isin = super().contains(params)
+        if not getattr(isin, "ndim", 0):
             # the mass and spin conversion costs 6.5 us; skip it for a single
             # point the bounds already reject
             return isin and self._constraints(params)
@@ -154,22 +167,23 @@ class UniformF0Tau(uniform.Uniform):
         f0 = params[self.rdfreq]
         tau = params[self.damping_time]
         # check if we need to specify a particular mode (l,m) != (2,2)
-        if re.match(r'f_\d{3}', self.rdfreq):
-            mode = self.rdfreq.strip('f_')
-            l, m = int(mode[0]), int(mode[1])
+        if re.match(r"f_\d{3}", self.rdfreq):
+            mode = self.rdfreq.strip("f_")
+            l, m = int(mode[0]), int(mode[1])  # noqa: E741
         else:
-            l, m = 2, 2
+            l, m = 2, 2  # noqa: E741
         # temporarily silence invalid warnings... these will just be ruled out
         # automatically
         with numpy.errstate(invalid="ignore"):
             mf = conversions.final_mass_from_f0_tau(f0, tau, l=l, m=m)
             sf = conversions.final_spin_from_f0_tau(f0, tau, l=l, m=m)
-            isin = (self.final_mass_bounds.contains(mf)
-                    & self.final_spin_bounds.contains(sf))
-        return isin
+            return self.final_mass_bounds.contains(
+                mf
+            ) & self.final_spin_bounds.contains(sf)
 
     def rvs(self, size=1):
-        """Draw random samples from this distribution.
+        """
+        Draw random samples from this distribution.
 
         Parameters
         ----------
@@ -180,6 +194,7 @@ class UniformF0Tau(uniform.Uniform):
         -------
         array
             A structured array of the random draws.
+
         """
         size = int(size)
         dtype = [(p, float) for p in self.params]
@@ -187,17 +202,18 @@ class UniformF0Tau(uniform.Uniform):
         remaining = size
         keepidx = 0
         while remaining:
-            draws = super(UniformF0Tau, self).rvs(size=remaining)
+            draws = super().rvs(size=remaining)
             mask = self._constraints(draws)
             addpts = mask.sum()
-            arr[keepidx:keepidx+addpts] = draws[mask]
+            arr[keepidx : keepidx + addpts] = draws[mask]
             keepidx += addpts
             remaining = size - keepidx
         return arr
 
     @classmethod
     def from_config(cls, cp, section, variable_args):
-        """Initialize this class from a config file.
+        """
+        Initialize this class from a config file.
 
         Bounds on ``f0``, ``tau``, ``final_mass`` and ``final_spin`` should
         be specified by providing ``min-{param}`` and ``max-{param}``. If
@@ -235,41 +251,48 @@ class UniformF0Tau(uniform.Uniform):
         UniformF0Tau :
             This class initialized with the parameters provided in the config
             file.
+
         """
         tag = variable_args
         variable_args = set(variable_args.split(pycbc.VARARGS_DELIM))
         # get f0 and tau
-        f0 = bounded.get_param_bounds_from_config(cp, section, tag, 'f0')
-        tau = bounded.get_param_bounds_from_config(cp, section, tag, 'tau')
+        f0 = bounded.get_param_bounds_from_config(cp, section, tag, "f0")
+        tau = bounded.get_param_bounds_from_config(cp, section, tag, "tau")
         # see if f0 and tau should be renamed
-        if cp.has_option_tag(section, 'rdfreq', tag):
-            rdfreq = cp.get_opt_tag(section, 'rdfreq', tag)
+        if cp.has_option_tag(section, "rdfreq", tag):
+            rdfreq = cp.get_opt_tag(section, "rdfreq", tag)
         else:
-            rdfreq = 'f0'
-        if cp.has_option_tag(section, 'damping_time', tag):
-            damping_time = cp.get_opt_tag(section, 'damping_time', tag)
+            rdfreq = "f0"
+        if cp.has_option_tag(section, "damping_time", tag):
+            damping_time = cp.get_opt_tag(section, "damping_time", tag)
         else:
-            damping_time = 'tau'
+            damping_time = "tau"
         # check that they match whats in the variable args
-        if not variable_args == set([rdfreq, damping_time]):
-            raise ValueError("variable args do not match rdfreq and "
-                             "damping_time names")
+        if not variable_args == {rdfreq, damping_time}:
+            raise ValueError("variable args do not match rdfreq and damping_time names")
         # get the final mass and spin values, if provided
         final_mass = bounded.get_param_bounds_from_config(
-            cp, section, tag, 'final_mass')
+            cp, section, tag, "final_mass"
+        )
         final_spin = bounded.get_param_bounds_from_config(
-            cp, section, tag, 'final_spin')
+            cp, section, tag, "final_spin"
+        )
         extra_opts = {}
-        if cp.has_option_tag(section, 'norm_tolerance', tag):
-            extra_opts['norm_tolerance'] = float(
-                cp.get_opt_tag(section, 'norm_tolerance', tag))
-        if cp.has_option_tag(section, 'norm_seed', tag):
-            extra_opts['norm_seed'] = int(
-                cp.get_opt_tag(section, 'norm_seed', tag))
-        return cls(f0=f0, tau=tau,
-                   final_mass=final_mass, final_spin=final_spin,
-                   rdfreq=rdfreq, damping_time=damping_time,
-                   **extra_opts)
+        if cp.has_option_tag(section, "norm_tolerance", tag):
+            extra_opts["norm_tolerance"] = float(
+                cp.get_opt_tag(section, "norm_tolerance", tag)
+            )
+        if cp.has_option_tag(section, "norm_seed", tag):
+            extra_opts["norm_seed"] = int(cp.get_opt_tag(section, "norm_seed", tag))
+        return cls(
+            f0=f0,
+            tau=tau,
+            final_mass=final_mass,
+            final_spin=final_spin,
+            rdfreq=rdfreq,
+            damping_time=damping_time,
+            **extra_opts,
+        )
 
 
 class BayesWaveSignalSNR(bounded.BoundedDist):
@@ -318,24 +341,26 @@ class BayesWaveSignalSNR(bounded.BoundedDist):
     >>> dist.pdf(snr=5.)
     0.05378...
     """
-    name = 'bayeswave_signal_snr'
 
-    def __init__(self, rho_star=5., **params):
+    name = "bayeswave_signal_snr"
+
+    def __init__(self, rho_star=5.0, **params):
         for param, bnds in params.items():
             if bnds is None:
-                params[param] = (0., numpy.inf)
+                params[param] = (0.0, numpy.inf)
         super().__init__(**params)
         self.rho_star = float(rho_star)
         if not self.rho_star > 0:
             raise ValueError("rho_star must be positive")
         self._sfbounds = {}
         self._cdfbounds = {}
-        self._lognorm = 0.
+        self._lognorm = 0.0
         for param in self._params:
             lower, upper = self._bounds[param]
             if lower < 0:
-                raise ValueError("the bounds of {} must be >= 0, got [{}, {}]"
-                                 .format(param, lower, upper))
+                raise ValueError(
+                    f"the bounds of {param} must be >= 0, got [{lower}, {upper}]"
+                )
             sfbounds = (self._sf(lower), self._sf(upper))
             self._sfbounds[param] = sfbounds
             self._cdfbounds[param] = (self._cdf(lower), self._cdf(upper))
@@ -356,25 +381,26 @@ class BayesWaveSignalSNR(bounded.BoundedDist):
     def _sf(self, rho):
         """The survival function, 1 - F(rho), of the untruncated
         distribution."""
-        u = numpy.asarray(rho, dtype=float) / (4. * self.rho_star)
-        with numpy.errstate(invalid='ignore', over='ignore'):
-            sf = (1. + 4. * u) / (1. + u)**4
-        return numpy.where(numpy.isinf(u), 0., sf)
+        u = numpy.asarray(rho, dtype=float) / (4.0 * self.rho_star)
+        with numpy.errstate(invalid="ignore", over="ignore"):
+            sf = (1.0 + 4.0 * u) / (1.0 + u) ** 4
+        return numpy.where(numpy.isinf(u), 0.0, sf)
 
     def _cdf(self, rho):
         """The cdf, F(rho), of the untruncated distribution. This is written
         as u^2 (6 + 4u + u^2) / (1 + u)^4, which equals 1 - sf without the
         loss of precision at small rho."""
-        u = numpy.asarray(rho, dtype=float) / (4. * self.rho_star)
-        with numpy.errstate(invalid='ignore', over='ignore'):
-            cdf = u * u * (6. + u * (4. + u)) / (1. + u)**4
-        return numpy.where(numpy.isinf(u), 1., cdf)
+        u = numpy.asarray(rho, dtype=float) / (4.0 * self.rho_star)
+        with numpy.errstate(invalid="ignore", over="ignore"):
+            cdf = u * u * (6.0 + u * (4.0 + u)) / (1.0 + u) ** 4
+        return numpy.where(numpy.isinf(u), 1.0, cdf)
 
     def _logpdf_untruncated(self, rho):
         """The log of the pdf of the untruncated distribution."""
-        with numpy.errstate(divide='ignore'):
-            return (numpy.log(3. * rho / (4. * self.rho_star**2))
-                    - 5. * numpy.log1p(rho / (4. * self.rho_star)))
+        with numpy.errstate(divide="ignore"):
+            return numpy.log(3.0 * rho / (4.0 * self.rho_star**2)) - 5.0 * numpy.log1p(
+                rho / (4.0 * self.rho_star)
+            )
 
     def _pdf(self, **kwargs):
         """Returns the pdf at the given values. The keyword arguments must
@@ -391,10 +417,10 @@ class BayesWaveSignalSNR(bounded.BoundedDist):
         """
         for p in self._params:
             if p not in kwargs:
-                raise ValueError(
-                    'Missing parameter {} to construct pdf.'.format(p))
+                raise ValueError(f"Missing parameter {p} to construct pdf.")
         return self._lognorm + sum(
-            self._logpdf_untruncated(kwargs[p]) for p in self._params)
+            self._logpdf_untruncated(kwargs[p]) for p in self._params
+        )
 
     def _cdfinv_param(self, param, value):
         """Return the inverse cdf, mapping the unit interval to the parameter
@@ -413,29 +439,30 @@ class BayesWaveSignalSNR(bounded.BoundedDist):
         # bracket the solution in u = rho / (4 rho_*); the survival function
         # decreases monotonically, and is < 5 / u^3 for u >= 1
         lower, upper = self._bounds[param]
-        ulo = numpy.full(target.shape, lower / (4. * self.rho_star))
+        ulo = numpy.full(target.shape, lower / (4.0 * self.rho_star))
         if numpy.isfinite(upper):
-            uhi = numpy.full(target.shape, upper / (4. * self.rho_star))
+            uhi = numpy.full(target.shape, upper / (4.0 * self.rho_star))
         else:
             # a target of 0 (value = 1) is the end point, set below
-            with numpy.errstate(divide='ignore'):
-                uhi = numpy.where(target > 0,
-                                  numpy.maximum(1., (5. / target)**(1. / 3.)),
-                                  1.)
+            with numpy.errstate(divide="ignore"):
+                uhi = numpy.where(
+                    target > 0, numpy.maximum(1.0, (5.0 / target) ** (1.0 / 3.0)), 1.0
+                )
         # bisect
         for _ in range(100):
             umid = 0.5 * (ulo + uhi)
             below = numpy.where(
                 use_cdf,
-                umid * umid * (6. + umid * (4. + umid)) / (1. + umid)**4
+                umid * umid * (6.0 + umid * (4.0 + umid)) / (1.0 + umid) ** 4
                 < target_cdf,
-                (1. + 4. * umid) / (1. + umid)**4 > target)
+                (1.0 + 4.0 * umid) / (1.0 + umid) ** 4 > target,
+            )
             ulo = numpy.where(below, umid, ulo)
             uhi = numpy.where(below, uhi, umid)
-        rho = 2. * self.rho_star * (ulo + uhi)
+        rho = 2.0 * self.rho_star * (ulo + uhi)
         # the end points
-        rho = numpy.where(value <= 0., lower, rho)
-        rho = numpy.where(value >= 1., upper, rho)
+        rho = numpy.where(value <= 0.0, lower, rho)
+        rho = numpy.where(value >= 1.0, upper, rho)
         if rho.ndim == 0:
             rho = float(rho)
         return rho
@@ -476,5 +503,6 @@ class BayesWaveSignalSNR(bounded.BoundedDist):
         BayesWaveSignalSNR
             A distribution instance.
         """
-        return bounded.bounded_from_config(cls, cp, section, variable_args,
-                                           bounds_required=False)
+        return bounded.bounded_from_config(
+            cls, cp, section, variable_args, bounds_required=False
+        )

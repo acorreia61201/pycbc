@@ -6,6 +6,19 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+env:
+  # Point curl and wget at the shared retry/hardening config in tools/.
+  # (Running the example scripts directly, without these set, is fine -
+  # they just fall back to curl/wget defaults.)
+  CURL_HOME: ${{ github.workspace }}/tools
+  WGETRC: ${{ github.workspace }}/tools/.wgetrc
+  # The PyCBC Live example runs 2 MPI processes on one machine. Some runners
+  # have an RDMA device (mana_0) that Open MPI's UCX layer picks but can't
+  # use, so the processes can't exchange messages. Use shared memory instead.
+  # (Only set here, so running the example elsewhere is unaffected.)
+  OMPI_MCA_pml: ob1
+  OMPI_MCA_btl: self,sm
+
 jobs:
   build:
     runs-on: ${{ matrix.os }}
@@ -22,6 +35,7 @@ jobs:
       uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
       with:
         pixi-version: latest
+        run-install: false
 
     - name: Inject Python Version
       run: |
@@ -39,7 +53,7 @@ jobs:
       run: |
         mkdir ~/lal_aux_data
         pushd ~/lal_aux_data
-        curl --show-error --silent --retry 5 --retry-delay 5 --retry-all-errors --fail \
+        curl --show-error --silent \
           --remote-name https://zenodo.org/records/14999310/files/SEOBNRv4ROM_v2.0.hdf5 \
           --remote-name https://zenodo.org/records/14999310/files/SEOBNRv4ROM_v3.0.hdf5
         popd

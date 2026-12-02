@@ -13,18 +13,20 @@
 # You should have received a copy of the GNU General Public License along
 # with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
-""" Functions for applying gates to data.
-"""
+"""Functions for applying gates to data."""
 
 import numpy
 import scipy.fft
 from scipy import linalg
+
 from pycbc.types import FrequencySeries
+
 from . import strain
 
 
 def _gates_from_cli(opts, gate_opt):
-    """Parses the given `gate_opt` into something understandable by
+    """
+    Parses the given `gate_opt` into something understandable by
     `strain.gate_data`.
     """
     gates = {}
@@ -32,13 +34,14 @@ def _gates_from_cli(opts, gate_opt):
         return gates
     for gate in getattr(opts, gate_opt):
         try:
-            ifo, central_time, half_dur, taper_dur = gate.split(':')
+            ifo, central_time, half_dur, taper_dur = gate.split(":")
             central_time = float(central_time)
             half_dur = float(half_dur)
             taper_dur = float(taper_dur)
-        except ValueError:
-            raise ValueError("--gate {} not formatted correctly; ".format(
-                gate) + "see help")
+        except ValueError as err:
+            raise ValueError(
+                f"--gate {gate} not formatted correctly; " + "see help"
+            ) from err
         try:
             gates[ifo].append((central_time, half_dur, taper_dur))
         except KeyError:
@@ -47,21 +50,24 @@ def _gates_from_cli(opts, gate_opt):
 
 
 def gates_from_cli(opts):
-    """Parses the --gate option into something understandable by
+    """
+    Parses the --gate option into something understandable by
     `strain.gate_data`.
     """
-    return _gates_from_cli(opts, 'gate')
+    return _gates_from_cli(opts, "gate")
 
 
 def psd_gates_from_cli(opts):
-    """Parses the --psd-gate option into something understandable by
+    """
+    Parses the --psd-gate option into something understandable by
     `strain.gate_data`.
     """
-    return _gates_from_cli(opts, 'psd_gate')
+    return _gates_from_cli(opts, "psd_gate")
 
 
 def apply_gates_to_td(strain_dict, gates):
-    """Applies the given dictionary of gates to the given dictionary of
+    """
+    Applies the given dictionary of gates to the given dictionary of
     strain.
 
     Parameters
@@ -77,6 +83,7 @@ def apply_gates_to_td(strain_dict, gates):
     -------
     dict
         Dictionary of time-domain strain with the gates applied.
+
     """
     # copy data to new dictionary
     outdict = dict(strain_dict.items())
@@ -86,7 +93,8 @@ def apply_gates_to_td(strain_dict, gates):
 
 
 def apply_gates_to_fd(stilde_dict, gates):
-    """Applies the given dictionary of gates to the given dictionary of
+    """
+    Applies the given dictionary of gates to the given dictionary of
     strain in the frequency domain.
 
     Gates are applied by IFFT-ing the strain data to the time domain, applying
@@ -105,47 +113,61 @@ def apply_gates_to_fd(stilde_dict, gates):
     -------
     dict
         Dictionary of frequency-domain strain with the gates applied.
+
     """
     # copy data to new dictionary
     outdict = dict(stilde_dict.items())
     # create a time-domin strain dictionary to apply the gates to
     strain_dict = dict([[ifo, outdict[ifo].to_timeseries()] for ifo in gates])
     # apply gates and fft back to the frequency domain
-    for ifo,d in apply_gates_to_td(strain_dict, gates).items():
+    for ifo, d in apply_gates_to_td(strain_dict, gates).items():
         outdict[ifo] = d.to_frequencyseries()
     return outdict
 
 
 def add_gate_option_group(parser):
-    """Adds the options needed to apply gates to data.
+    """
+    Adds the options needed to apply gates to data.
 
     Parameters
     ----------
     parser : object
         ArgumentParser instance.
+
     """
     gate_group = parser.add_argument_group("Options for gating data")
 
-    gate_group.add_argument("--gate", nargs="+", type=str,
-                            metavar="IFO:CENTRALTIME:HALFDUR:TAPERDUR",
-                            help="Apply one or more gates to the data before "
-                                 "filtering.")
-    gate_group.add_argument("--gate-overwhitened", action="store_true",
-                            help="Overwhiten data first, then apply the "
-                                 "gates specified in --gate. Overwhitening "
-                                 "allows for sharper tapers to be used, "
-                                 "since lines are not blurred.")
-    gate_group.add_argument("--psd-gate", nargs="+", type=str,
-                            metavar="IFO:CENTRALTIME:HALFDUR:TAPERDUR",
-                            help="Apply one or more gates to the data used "
-                                 "for computing the PSD. Gates are applied "
-                                 "prior to FFT-ing the data for PSD "
-                                 "estimation.")
+    gate_group.add_argument(
+        "--gate",
+        nargs="+",
+        type=str,
+        metavar="IFO:CENTRALTIME:HALFDUR:TAPERDUR",
+        help="Apply one or more gates to the data before filtering.",
+    )
+    gate_group.add_argument(
+        "--gate-overwhitened",
+        action="store_true",
+        help="Overwhiten data first, then apply the "
+        "gates specified in --gate. Overwhitening "
+        "allows for sharper tapers to be used, "
+        "since lines are not blurred.",
+    )
+    gate_group.add_argument(
+        "--psd-gate",
+        nargs="+",
+        type=str,
+        metavar="IFO:CENTRALTIME:HALFDUR:TAPERDUR",
+        help="Apply one or more gates to the data used "
+        "for computing the PSD. Gates are applied "
+        "prior to FFT-ing the data for PSD "
+        "estimation.",
+    )
     return gate_group
 
 
 def gate_and_paint(data, lindex, rindex, invpsd, copy=True):
-    """Gates and in-paints data using a Toeplitz solver.
+    """
+    Gates and in-paints data using a Toeplitz solver.
 
     Parameters
     ----------
@@ -165,6 +187,7 @@ def gate_and_paint(data, lindex, rindex, invpsd, copy=True):
     -------
     TimeSeries :
         The gated and in-painted time series.
+
     """
     # Uses the hole-filling method of
     # https://arxiv.org/pdf/1908.05644.pdf
@@ -173,17 +196,21 @@ def gate_and_paint(data, lindex, rindex, invpsd, copy=True):
         data = data.copy()
     data[lindex:rindex] = 0
     # get the over-whitened gated data
-    tdfilter = invpsd.astype('complex').to_timeseries() * invpsd.delta_t
+    tdfilter = invpsd.astype("complex").to_timeseries() * invpsd.delta_t
     owhgated_data = (data.to_frequencyseries() * invpsd).to_timeseries()
 
     # remove the projection into the null space
-    proj = linalg.solve_toeplitz(tdfilter[:(rindex - lindex)],
-                                 owhgated_data[lindex:rindex])
+    proj = linalg.solve_toeplitz(
+        tdfilter[: (rindex - lindex)], owhgated_data[lindex:rindex]
+    )
     data[lindex:rindex] -= proj
     return data
 
+
 def invert_covariance(invpsd, lindex, rindex):
-    """Calculate the uninverted covariance matrix.
+    """
+    Calculate the uninverted covariance matrix.
+
     Parameters
     ----------
     invpsd : FrequencySeries
@@ -198,13 +225,14 @@ def invert_covariance(invpsd, lindex, rindex):
     array :
         The uninverted covariance matrix associated with the inverse PSD in the
         time window [lindex, rindex].
-    """
-    tdfilter = invpsd.astype('complex').to_timeseries() * invpsd.delta_t
-    mat = linalg.toeplitz(tdfilter[:(rindex-lindex)])
-    invmat = linalg.inv(mat)
-    return invmat
 
-class ToeplitzInverse(object):
+    """
+    tdfilter = invpsd.astype("complex").to_timeseries() * invpsd.delta_t
+    mat = linalg.toeplitz(tdfilter[: (rindex - lindex)])
+    return linalg.inv(mat)
+
+
+class ToeplitzInverse:
     """Applies the inverse of a symmetric, positive-definite Toeplitz matrix.
 
     This uses the Gohberg-Semencul formula, which writes the inverse of an
@@ -239,30 +267,32 @@ class ToeplitzInverse(object):
         starting point for the iterative refinement rather than solving for
         it with the Levinson recursion.
     """
+
     def __init__(self, col, refinement_steps=1, first_column=None):
         col = numpy.asarray(col).real
         n = len(col)
         self.n = n
         # zero padding to at least 2n - 1 makes the circular convolutions
         # linear
-        self.nfft = scipy.fft.next_fast_len(2*n - 1, real=True)
+        self.nfft = scipy.fft.next_fast_len(2 * n - 1, real=True)
         e0 = numpy.zeros(n)
-        e0[0] = 1.
+        e0[0] = 1.0
         if first_column is None:
             x = linalg.solve_toeplitz(col, e0)
         else:
             x = numpy.asarray(first_column, dtype=float)
             if len(x) != n:
-                raise ValueError('first_column must have the same length as '
-                                 'col')
+                raise ValueError("first_column must have the same length as col")
         self._set_column(x)
         # iterative refinement; T is applied as a circular convolution with
         # the symmetric extension of its first column
-        fcol = scipy.fft.rfft(numpy.concatenate(
-            [col, numpy.zeros(self.nfft - 2*n + 1), col[:0:-1]]))
+        fcol = scipy.fft.rfft(
+            numpy.concatenate([col, numpy.zeros(self.nfft - 2 * n + 1), col[:0:-1]])
+        )
         for _ in range(refinement_steps):
-            resid = e0 - scipy.fft.irfft(fcol * scipy.fft.rfft(x, self.nfft),
-                                         self.nfft)[:n]
+            resid = (
+                e0 - scipy.fft.irfft(fcol * scipy.fft.rfft(x, self.nfft), self.nfft)[:n]
+            )
             x = x + self.apply(resid)
             self._set_column(x)
 
@@ -316,11 +346,14 @@ class ToeplitzInverse(object):
         fx, fzjx = self._column_ffts()
         # L(v)^T y is the reverse of L(v) applied to the reversed y
         fb = scipy.fft.rfft(b[..., ::-1], nfft, axis=-1)
-        r1 = scipy.fft.irfft(fb * fx, nfft, axis=-1)[..., n-1::-1]
-        r2 = scipy.fft.irfft(fb * fzjx, nfft, axis=-1)[..., n-1::-1]
-        out = scipy.fft.irfft(scipy.fft.rfft(r1, nfft, axis=-1) * fx
-                              - scipy.fft.rfft(r2, nfft, axis=-1) * fzjx,
-                              nfft, axis=-1)[..., :n]
+        r1 = scipy.fft.irfft(fb * fx, nfft, axis=-1)[..., n - 1 :: -1]
+        r2 = scipy.fft.irfft(fb * fzjx, nfft, axis=-1)[..., n - 1 :: -1]
+        out = scipy.fft.irfft(
+            scipy.fft.rfft(r1, nfft, axis=-1) * fx
+            - scipy.fft.rfft(r2, nfft, axis=-1) * fzjx,
+            nfft,
+            axis=-1,
+        )[..., :n]
         out /= self.x0
         return out
 
@@ -364,26 +397,26 @@ def levinson_first_columns(col, sizes):
     sizes = set(int(k) for k in sizes)
     nmax = max(sizes)
     if nmax > len(col):
-        raise ValueError('col is shorter than the largest size')
+        raise ValueError("col is shorter than the largest size")
     out = {}
     # the recursion alternates between two buffers to avoid allocating new
     # arrays at every step
     fbuf = numpy.zeros(nmax)
     gbuf = numpy.zeros(nmax)
-    fbuf[0] = 1. / col[0]
+    fbuf[0] = 1.0 / col[0]
     if 1 in sizes:
         out[1] = fbuf[:1].copy()
     for k in range(1, nmax):
         f = fbuf[:k]
         eps = numpy.dot(col[k:0:-1], f)
-        g = gbuf[:k+1]
+        g = gbuf[: k + 1]
         g[:k] = f
-        g[k] = 0.
+        g[k] = 0.0
         g[1:] -= eps * f[::-1]
-        g /= 1. - eps*eps
+        g /= 1.0 - eps * eps
         fbuf, gbuf = gbuf, fbuf
-        if k+1 in sizes:
-            out[k+1] = fbuf[:k+1].copy()
+        if k + 1 in sizes:
+            out[k + 1] = fbuf[: k + 1].copy()
     return out
 
 
@@ -411,12 +444,13 @@ def toeplitz_inverses(invpsd, sizes, refinement_steps=1):
     dict :
         Dictionary of size -> :py:class:`ToeplitzInverse`.
     """
-    tdfilter = invpsd.astype('complex').to_timeseries() * invpsd.delta_t
+    tdfilter = invpsd.astype("complex").to_timeseries() * invpsd.delta_t
     col = tdfilter.numpy().real
     columns = levinson_first_columns(col, sizes)
-    return {k: ToeplitzInverse(col[:k], refinement_steps=refinement_steps,
-                               first_column=x)
-            for k, x in columns.items()}
+    return {
+        k: ToeplitzInverse(col[:k], refinement_steps=refinement_steps, first_column=x)
+        for k, x in columns.items()
+    }
 
 
 def toeplitz_inverse(invpsd, lindex, rindex):
@@ -439,8 +473,8 @@ def toeplitz_inverse(invpsd, lindex, rindex):
     ToeplitzInverse :
         Object that applies the inverse of the matrix.
     """
-    tdfilter = invpsd.astype('complex').to_timeseries() * invpsd.delta_t
-    return ToeplitzInverse(tdfilter[:(rindex-lindex)].numpy())
+    tdfilter = invpsd.astype("complex").to_timeseries() * invpsd.delta_t
+    return ToeplitzInverse(tdfilter[: (rindex - lindex)].numpy())
 
 
 def gate_and_paint_gs(data, lindex, rindex, invpsd, invmat=None, copy=True):
@@ -484,7 +518,8 @@ def gate_and_paint_gs(data, lindex, rindex, invpsd, invmat=None, copy=True):
 
 
 def gate_and_paint_matmul(data, lindex, rindex, invpsd, invmat=None, copy=True):
-    """Gates and in-paints data using explicit matrix multiplication.
+    """
+    Gates and in-paints data using explicit matrix multiplication.
 
     Parameters
     ----------
@@ -501,11 +536,12 @@ def gate_and_paint_matmul(data, lindex, rindex, invpsd, invmat=None, copy=True):
     copy : bool, optional
         Copy the data before applying the gate. Otherwise, the gate will
         be applied in-place. Default is True.
-    
+
     Returns
     -------
     TimeSeries :
         The gated and in-painted time series.
+
     """
     if copy:
         data = data.copy()
@@ -523,8 +559,9 @@ def gate_and_paint_matmul(data, lindex, rindex, invpsd, invmat=None, copy=True):
     return data
 
 
-def batch_gate_and_paint_fd(htildes, time, window, invpsd,
-                            paint_method='toeplitz', invmat=None):
+def batch_gate_and_paint_fd(
+    htildes, time, window, invpsd, paint_method="toeplitz", invmat=None
+):
     """Gates and in-paints several frequency series at once.
 
     This gives the same result as calling
@@ -563,16 +600,31 @@ def batch_gate_and_paint_fd(htildes, time, window, invpsd,
     """
     h0 = htildes[0]
     fdata = batch_gate_and_paint_fd_array(
-        numpy.array([h.numpy() for h in htildes]), float(h0.delta_f),
-        float(h0.start_time), time, window, invpsd,
-        paint_method=paint_method, invmat=invmat)
-    return [FrequencySeries(fd, delta_f=h.delta_f, epoch=h.epoch, copy=False)
-            for fd, h in zip(fdata, htildes)]
+        numpy.array([h.numpy() for h in htildes]),
+        float(h0.delta_f),
+        float(h0.start_time),
+        time,
+        window,
+        invpsd,
+        paint_method=paint_method,
+        invmat=invmat,
+    )
+    return [
+        FrequencySeries(fd, delta_f=h.delta_f, epoch=h.epoch, copy=False)
+        for fd, h in zip(fdata, htildes)
+    ]
 
 
-def batch_gate_and_paint_fd_array(fdata, delta_f, start_time, time, window,
-                                  invpsd, paint_method='toeplitz',
-                                  invmat=None):
+def batch_gate_and_paint_fd_array(
+    fdata,
+    delta_f,
+    start_time,
+    time,
+    window,
+    invpsd,
+    paint_method="toeplitz",
+    invmat=None,
+):
     """Gates and in-paints several frequency series stored in a 2D array.
 
     This is the same as :py:func:`batch_gate_and_paint_fd`, but takes and
@@ -609,7 +661,7 @@ def batch_gate_and_paint_fd_array(fdata, delta_f, start_time, time, window,
     """
     nfreq = fdata.shape[1]
     tlen = 2 * (nfreq - 1)
-    delta_t = 1. / (tlen * delta_f)
+    delta_t = 1.0 / (tlen * delta_f)
     # same as TimeSeries.get_gate_indices
     lindex = max(int((time - window - start_time) / delta_t), 0)
     rindex = min(int((time + window - start_time) / delta_t), tlen)
@@ -620,8 +672,7 @@ def batch_gate_and_paint_fd_array(fdata, delta_f, start_time, time, window,
     # correction, rather than to the series, since the output is the
     # series minus the (unshifted) correction
     if offset != 0:
-        shift = numpy.exp(-2j * numpy.pi * offset
-                          * (numpy.arange(nfreq) * delta_f))
+        shift = numpy.exp(-2j * numpy.pi * offset * (numpy.arange(nfreq) * delta_f))
         owhfilter = shift * invpsd.numpy()
     else:
         shift = None
@@ -641,11 +692,10 @@ def batch_gate_and_paint_fd_array(fdata, delta_f, start_time, time, window,
     owh = owh[:, lindex:rindex] * (tlen * delta_f)
     # apply T^{-1} to get the correction in the gate as a
     # (number of series) x (gate length) array
-    if paint_method == 'toeplitz':
-        tdfilter = invpsd.astype('complex').to_timeseries() * invpsd.delta_t
-        corr = linalg.solve_toeplitz(tdfilter[:(rindex - lindex)].numpy(),
-                                     owh.T).T
-    elif paint_method == 'matmul':
+    if paint_method == "toeplitz":
+        tdfilter = invpsd.astype("complex").to_timeseries() * invpsd.delta_t
+        corr = linalg.solve_toeplitz(tdfilter[: (rindex - lindex)].numpy(), owh.T).T
+    elif paint_method == "matmul":
         if invmat is None:
             invmat = invert_covariance(invpsd, lindex, rindex)
         # BLAS is several times faster multiplying the (thin) gated series by
@@ -656,12 +706,12 @@ def batch_gate_and_paint_fd_array(fdata, delta_f, start_time, time, window,
             corr = (invmat @ owh.T).T
         else:
             corr = owh @ invmat.T
-    elif paint_method == 'gs':
+    elif paint_method == "gs":
         if invmat is None:
             invmat = toeplitz_inverse(invpsd, lindex, rindex)
         corr = invmat.apply(owh)
     else:
-        raise ValueError(f'Unrecognized paint_method input {paint_method}')
+        raise ValueError(f"Unrecognized paint_method input {paint_method}")
     # subtract the correction in the frequency domain
     tcorr = numpy.zeros((fdata.shape[0], tlen))
     tcorr[:, lindex:rindex] = corr
