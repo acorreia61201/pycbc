@@ -29,7 +29,7 @@ import logging
 import os
 from abc import ABCMeta, abstractmethod
 
-import numpy
+import numpy as np
 from numpy import pi
 
 from pycbc import strain
@@ -1645,7 +1645,7 @@ def _td_to_fd_batch(series, delta_f):
     ``to_frequencyseries`` on each.
     """
     x0 = series[0]
-    if x0.dtype != numpy.float64 or any(
+    if x0.dtype != np.float64 or any(
         len(x) != len(x0) or x.delta_t != x0.delta_t or x.dtype != x0.dtype
         for x in series[1:]
     ):
@@ -1655,11 +1655,11 @@ def _td_to_fd_batch(series, delta_f):
     if tlen < len(x0):
         # to_frequencyseries will raise the appropriate error
         return [x.to_frequencyseries(delta_f=delta_f) for x in series]
-    fdata = numpy.fft.rfft(numpy.array([x.numpy() for x in series]), n=tlen, axis=1)
+    fdata = np.fft.rfft(np.array([x.numpy() for x in series]), n=tlen, axis=1)
     fdata *= x0.delta_t
     return [
         FrequencySeries(fd, delta_f=delta_f, epoch=x.start_time, copy=False)
-        for fd, x in zip(fdata, series)
+        for fd, x in zip(fdata, series, strict=True)
     ]
 
 
@@ -1691,7 +1691,7 @@ class FDomainDetFrameTwoPolTwoPhaseModesGenerator(BaseFDomainDetFrameGenerator):
 
     Parameters
     ----------
-    rFrameGeneratorClass : class
+    rframe_generator_class : class
         The class to use for generating the waveform modes in the radiation
         frame, e.g., :py:class:`TDomainMassSpinRingdownGenerator` with a modes
         approximant. This should be the class, not an instance of the class
@@ -1714,7 +1714,7 @@ class FDomainDetFrameTwoPolTwoPhaseModesGenerator(BaseFDomainDetFrameGenerator):
         call-to-call of the generate function.
     """
 
-    location_args = set(["tc", "ra", "dec"])
+    location_args = {"tc", "ra", "dec"}
     """ set(['tc', 'ra', 'dec']):
         The set of location parameters. These are not passed to the rFrame
         generator class; instead, they are used to shift the waveform in time.
@@ -1822,15 +1822,15 @@ class FDomainDetFrameTwoPolTwoPhaseModesGenerator(BaseFDomainDetFrameGenerator):
                 for det in h:
                     for x in h[det][mode]:
                         x.resize(ceilpow2(len(x) - 1) + 1)
-                gated = []
-                for idx in range(4):
-                    gated.append(
-                        strain.apply_gates_to_fd(
-                            {det: h[det][mode][idx] for det in h}, self.gates
-                        )
+                gated = [
+                    strain.apply_gates_to_fd(
+                        {det: hdet[mode][idx] for det, hdet in h.items()},
+                        self.gates,
                     )
-                for det in h:
-                    h[det][mode] = tuple(g[det] for g in gated)
+                    for idx in range(4)
+                ]
+                for det, hdet in h.items():
+                    hdet[mode] = tuple(g[det] for g in gated)
         return h
 
     @staticmethod

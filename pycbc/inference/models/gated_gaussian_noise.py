@@ -55,9 +55,11 @@ logger = logging.getLogger(__name__)
 
 
 def _toeplitz_inverses_task(args):
-    """Calls toeplitz_inverses with the given (detector, invpsd, sizes)
+    """
+    Calls toeplitz_inverses with the given (detector, invpsd, sizes)
     tuple, returning the detector and the result. Used by
-    BaseGatedGaussian.fill_gate_cache with a pool."""
+    BaseGatedGaussian.fill_gate_cache with a pool.
+    """
     det, invpsd, sizes = args
     return det, toeplitz_inverses(invpsd, sizes)
 
@@ -80,7 +82,8 @@ def _round_gate_time(time):
 
 
 def _parse_angle(value):
-    """Converts an angle to a float.
+    """
+    Converts an angle to a float.
 
     The angle may be a number, or a string that is either a number or an
     arithmetic expression of numbers and ``pi`` (e.g., ``'pi'``, ``'2*pi'``,
@@ -94,7 +97,7 @@ def _parse_angle(value):
         pass
     if not set(value.replace("pi", "")) <= set("0123456789.+-*/() e"):
         raise ValueError(f"unrecognized angle {value!r}")
-    return float(eval(value, {"__builtins__": {}}, {"pi": numpy.pi}))
+    return float(eval(value, {"__builtins__": {}}, {"pi": numpy.pi}))  # noqa: S307
 
 
 class BaseGatedGaussian(BaseGaussianNoise):
@@ -290,6 +293,7 @@ class BaseGatedGaussian(BaseGaussianNoise):
 
         Returns the sample points used for linear fit generation as well as the
         linear fit parameters.
+
         """
         # initialize lists for matrix sizes and determinants
         sample_sizes = []
@@ -557,7 +561,8 @@ class BaseGatedGaussian(BaseGaussianNoise):
         return out
 
     def fill_gate_cache(self, samples, pool=None):
-        """Adds the in-painting inverses for the gate sizes of the given
+        """
+        Adds the in-painting inverses for the gate sizes of the given
         samples to the cache.
 
         The gate start and end times of every sample are converted to each
@@ -586,6 +591,7 @@ class BaseGatedGaussian(BaseGaussianNoise):
         pool : pool object, optional
             Pool used to set up the inverses of different detectors in
             parallel. If None, they are set up in serial.
+
         """
         if self.paint_method != "gs":
             raise ValueError(
@@ -645,7 +651,7 @@ class BaseGatedGaussian(BaseGaussianNoise):
             rindex = numpy.trunc((gt + window - st) / dt).astype(int)
             lindex = numpy.clip(lindex, 0, None)
             rindex = numpy.clip(rindex, None, len(ts))
-            sizes = set(int(k) for k in numpy.unique(rindex - lindex) if k > 0)
+            sizes = {int(k) for k in numpy.unique(rindex - lindex) if k > 0}
             new = [k for k in sizes if det not in self._cov_matrices.get(k, {})]
             if not new:
                 continue
@@ -667,7 +673,8 @@ class BaseGatedGaussian(BaseGaussianNoise):
                 self._cov_matrices.setdefault(k, {})[det] = tinv
 
     def _warmup(self, pool):
-        """Fills the cache of in-painting inverses using samples drawn from
+        """
+        Fills the cache of in-painting inverses using samples drawn from
         the prior.
 
         This is only done for the ``'gs'`` paint method (the other methods
@@ -684,6 +691,7 @@ class BaseGatedGaussian(BaseGaussianNoise):
         ----------
         pool : pool object
             Pool used to parallelize the set up over detectors.
+
         """
         nsamples = self.gate_cache_samples
         if self.paint_method != "gs" or nsamples <= 0:
@@ -794,7 +802,8 @@ class BaseGatedGaussian(BaseGaussianNoise):
         return gatetimes
 
     def _detector_gate_times(self, params):
-        """Gets the gate times that are given for each detector by the
+        """
+        Gets the gate times that are given for each detector by the
         ``t_gate_start_{det}`` and ``t_gate_end_{det}`` parameters.
 
         Parameters
@@ -808,6 +817,7 @@ class BaseGatedGaussian(BaseGaussianNoise):
             Dictionary of detector names -> (gate start, gate end), for the
             detectors that have at least one edge of their gate given. An
             edge that is not given is None.
+
         """
         detgates = {}
         for det in self._invpsds:
@@ -818,9 +828,11 @@ class BaseGatedGaussian(BaseGaussianNoise):
         return detgates
 
     def _needs_sky_gate(self, detgates):
-        """Whether any detector has an edge of its gate that is not given by
+        """
+        Whether any detector has an edge of its gate that is not given by
         the per-detector gate times ``detgates``, and so must be shifted into
-        the detector's frame using the sky location."""
+        the detector's frame using the sky location.
+        """
         return any(
             edge is None
             for det in self._invpsds
@@ -2020,7 +2032,8 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
         )
 
     def get_waveforms(self):
-        r"""Generate the waveforms.
+        r"""
+        Generate the waveforms.
 
         Returns
         -------
@@ -2028,6 +2041,7 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
             Dictionary of detector names -> modes -> (h_c, h_s), where
             ``h_c`` (``h_s``) is the cosine (sine) term of the mode in the
             detector.
+
         """
         if self._current_wfs is None:
             params = self.current_params.copy()
@@ -2080,12 +2094,14 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
         return self._current_wfs
 
     def get_gated_waveforms(self):
-        r"""Generate the gated waveforms.
+        r"""
+        Generate the gated waveforms.
 
         Returns
         -------
         dict :
             Dictionary of detector names -> modes -> gated (h_c, h_s).
+
         """
         wfs = self.get_waveforms()
         stacks = self._stacked(wfs)
@@ -2140,7 +2156,8 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
         return out
 
     def _stacked(self, wfs):
-        """Returns the terms of the given waveforms, stacked into a
+        """
+        Returns the terms of the given waveforms, stacked into a
         ``(number of terms) x (number of frequencies)`` array for each
         detector.
 
@@ -2165,7 +2182,8 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
         ]
 
     def _det_inner_products(self, det, wfs, gated_wfs, gated_data):
-        r"""Computes the inner products in the given detector.
+        r"""
+        Computes the inner products in the given detector.
 
         The inner products are computed between all of the terms
         :math:`u_k`, where :math:`k` runs over the modes and, for each mode,
@@ -2181,6 +2199,7 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
             :math:`\left<u_k, d\right> + \left<d, u_k\right>`.
         dd : float
             :math:`\left<d, d\right>`.
+
         """
         # we always filter the entire segment starting from kmin, since the
         # gated series may have high frequency components
@@ -2206,7 +2225,8 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
         return uv, ud, dd
 
     def _scale_factors(self, modes, uv):
-        """Computes the scale factor of every mode.
+        """
+        Computes the scale factor of every mode.
 
         Parameters
         ----------
@@ -2220,6 +2240,7 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
         -------
         dict :
             Dictionary of mode -> scale factor.
+
         """
         scales = {}
         for ii, mode in enumerate(modes):
@@ -2241,13 +2262,15 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
 
     @catch_waveform_error
     def _loglikelihood(self):
-        r"""Computes the log likelihood marginalized over the reference
+        r"""
+        Computes the log likelihood marginalized over the reference
         phase.
 
         Returns
         -------
         float
             The value of the marginalized log likelihood.
+
         """
         # get waveforms
         wfs = self.get_waveforms()
@@ -2353,7 +2376,8 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
 
 
 class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
-    r"""Gated Gaussian noise model that numerically marginalizes over both
+    r"""
+    Gated Gaussian noise model that numerically marginalizes over both
     polarization and the phase of a (multimode) signal.
 
     This combines :py:class:`GatedGaussianMargPol` and
@@ -2489,8 +2513,9 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
         self.ref_phase = ref_phase
         if phase_names is None:
             logger.warning(
-                "No phase_names provided. Assuming single mode "
-                f"specified by ref_phase {ref_phase}"
+                "No phase_names provided. Assuming single mode specified by "
+                "ref_phase %s",
+                ref_phase,
             )
             self.phase_names = [ref_phase]
         elif isinstance(phase_names, list):
@@ -2568,7 +2593,8 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
 
     @classmethod
     def from_config(cls, cp, data_section="data", data=None, psds=None, **kwargs):
-        """Adds additional keyword arguments based on config file.
+        """
+        Adds additional keyword arguments based on config file.
 
         Additional keyword arguments are:
 
@@ -2600,7 +2626,8 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
         )
 
     def get_waveforms(self):
-        r"""Generate the waveforms.
+        r"""
+        Generate the waveforms.
 
         If SNRs are sampled, the amplitudes of the modes in the
         ``snr_mode_map`` are set to the fiducial value.
@@ -2614,6 +2641,7 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
             detector has been applied, but not the antenna patterns. If SNRs
             are not being sampled, the modes are summed together and stored
             under a single ``'summed'`` key.
+
         """
         if self._current_wfs is None:
             params = self.current_params.copy()
@@ -2673,13 +2701,15 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
         return self._current_wfs
 
     def get_gated_waveforms(self):
-        r"""Generate the gated waveforms.
+        r"""
+        Generate the gated waveforms.
 
         Returns
         -------
         dict :
             Dictionary of detector names -> modes -> gated
             (hp_c, hp_s, hc_c, hc_s).
+
         """
         wfs = self.get_waveforms()
         stacks = self._stacked(wfs)
@@ -2734,7 +2764,8 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
         return out
 
     def _stacked(self, wfs):
-        """Returns the terms of the given waveforms, stacked into a
+        """
+        Returns the terms of the given waveforms, stacked into a
         ``(number of terms) x (number of frequencies)`` array for each
         detector.
 
@@ -2752,7 +2783,8 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
         }
 
     def get_gate_times_hmeco(self):
-        """Gets the time to apply a gate based on the current sky position.
+        """
+        Gets the time to apply a gate based on the current sky position.
 
         The time is calculated from the cosine term of the plus polarization,
         summed over modes.
@@ -2761,6 +2793,7 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
         -------
         dict :
             Dictionary of detector names -> (gate start, gate width)
+
         """
         # generate the template waveform
         wfs = self.get_waveforms()
@@ -2792,9 +2825,11 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
 
     @property
     def _extra_stats(self):
-        """Adds the maxL phase, polarization, and corresponding likelihood,
+        """
+        Adds the maxL phase, polarization, and corresponding likelihood,
         and the scale factor of each mode whose SNR is sampled (at the maxL
-        polarization)."""
+        polarization).
+        """
         return ["maxl_phase", "maxl_polarization", "maxl_logl"] + [
             f"scale_factor_{mode}" for mode in self.mode_names
         ]
@@ -2808,8 +2843,9 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
         self._current_stats.maxl_logl = -numpy.inf
         return -numpy.inf
 
-    def _det_inner_products(self, det, modes, wfs, gated_wfs, gated_data):
-        r"""Computes the inner products in the given detector.
+    def _det_inner_products(self, det, wfs, gated_wfs, gated_data):
+        r"""
+        Computes the inner products in the given detector.
 
         The inner products are computed between all of the terms
         :math:`u_k`, where :math:`k` runs over the modes and, for each mode,
@@ -2825,6 +2861,7 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
             :math:`\left<u_k, d\right> + \left<d, u_k\right>`.
         dd : float
             :math:`\left<d, d\right>`.
+
         """
         # we always filter the entire segment starting from kmin, since the
         # gated series may have high frequency components
@@ -2850,13 +2887,15 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
         return uv, ud, dd
 
     def _scale_factors(self, modes, fpfc, uvs):
-        """Computes the scale factor of every mode at every polarization.
+        """
+        Computes the scale factor of every mode at every polarization.
 
         Returns
         -------
         dict :
             Dictionary of mode -> array of scale factors, one for each
             polarization.
+
         """
         scales = {}
         if not self.sample_snrs:
@@ -2891,13 +2930,15 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
 
     @catch_waveform_error
     def _loglikelihood(self):
-        r"""Computes the log likelihood marginalized over phase and
+        r"""
+        Computes the log likelihood marginalized over phase and
         polarization.
 
         Returns
         -------
         float
             The value of the marginalized log likelihood.
+
         """
         # get waveforms
         wfs = self.get_waveforms()
@@ -2922,7 +2963,7 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
             # evaluate antenna pattern
             fpfc[det] = self.dets[det].antenna_pattern(ra, dec, self.pol, tc)
             uvs[det], uds[det], dd = self._det_inner_products(
-                det, modes, wfs, gated_wfs, gated_data
+                det, wfs, gated_wfs, gated_data
             )
             # get the normalization in this detector
             start_index, end_index = self.gate_indices(det)
@@ -2989,7 +3030,8 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
 
     @property
     def multi_signal_support(self):
-        """The list of classes that this model supports in a multi-signal
+        """
+        The list of classes that this model supports in a multi-signal
         likelihood
         """
         return [type(self)]
@@ -2997,13 +3039,13 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
     @catch_waveform_error
     def multi_loglikelihood(self, models):
         """Calculate a multi-model (signal) likelihood"""
-        if any(m.sample_snrs for m in models + [self]):
+        if any(m.sample_snrs for m in [*models, self]):
             raise NotImplementedError(
                 "multi-signal likelihoods are not supported when sampling SNRs"
             )
         # Generate the waveforms for each submodel; since SNRs are not
         # sampled, each only has a single (summed) mode
-        wfs = [m.get_waveforms() for m in models + [self]]
+        wfs = [m.get_waveforms() for m in [*models, self]]
         # combine into a single waveform
         combine = {}
         for det in self.data:

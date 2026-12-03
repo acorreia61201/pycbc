@@ -410,6 +410,7 @@ __all__ = [
     "GatedGaussianMargPhase",
     "GatedGaussianMargPol",
     "GatedGaussianMultimodeMargPhase",
+    "GatedGaussianMultimodeMargPhasePol",
     "GatedGaussianNoise",
     "GaussianNoise",
     "HierarchicalModel",
