@@ -29,17 +29,24 @@ workflows.
 
 # FIXME: Is this module still relevant for any code? Can it be removed?
 
+import configparser
 import logging
-import configparser as ConfigParser
 
-from pycbc.workflow.core import FileList
-from pycbc.workflow.core import make_analysis_dir, resolve_url_to_file
+from pycbc.workflow.core import FileList, resolve_url_to_file
 
-logger = logging.getLogger('pycbc.workflow.psdfiles')
+logger = logging.getLogger(__name__)
 
-def setup_psd_workflow(workflow, science_segs, datafind_outs,
-                             output_dir=None, tags=None):
-    '''
+
+# science_segs, datafind_outs and output_dir are unused, but kept so that
+# existing calls keep working
+def setup_psd_workflow(
+    workflow,
+    science_segs,  # noqa: ARG001
+    datafind_outs,  # noqa: ARG001
+    output_dir=None,  # noqa: ARG001
+    tags=None,
+):
+    """
     Setup static psd section of CBC workflow. At present this only supports pregenerated
     psd files, in the future these could be created within the workflow.
 
@@ -48,7 +55,7 @@ def setup_psd_workflow(workflow, science_segs, datafind_outs,
     workflow: pycbc.workflow.core.Workflow
         An instanced class that manages the constructed workflow.
     science_segs : Keyed dictionary of igwn_segments.segmentlist objects
-        scienceSegs[ifo] holds the science segments to be analysed for each
+        science_segs[ifo] holds the science segments to be analysed for each
         ifo.
     datafind_outs : pycbc.workflow.core.FileList
         The file list containing the datafind files.
@@ -59,39 +66,38 @@ def setup_psd_workflow(workflow, science_segs, datafind_outs,
         that would be produced in multiple calls to this function.
 
     Returns
-    --------
+    -------
     psd_files : pycbc.workflow.core.FileList
         The FileList holding the psd files, 0 or 1 per ifo
-    '''
+
+    """
     if tags is None:
         tags = []
     logger.info("Entering static psd module.")
-    make_analysis_dir(output_dir)
     cp = workflow.cp
 
     # Parse for options in ini file.
     try:
-        psdMethod = cp.get_opt_tags("workflow-psd", "psd-method",
-                                     tags)
-    except:
+        psd_method = cp.get_opt_tags("workflow-psd", "psd-method", tags)
+    except configparser.Error:
         # Predefined PSD sare optional, just return an empty list if not
         # provided.
         return FileList([])
 
-    if psdMethod == "PREGENERATED_FILE":
+    if psd_method == "PREGENERATED_FILE":
         logger.info("Setting psd from pre-generated file(s).")
         psd_files = setup_psd_pregenerated(workflow, tags=tags)
     else:
-        errMsg = "PSD method not recognized. Only "
-        errMsg += "PREGENERATED_FILE is currently supported."
-        raise ValueError(errMsg)
+        err_msg = "PSD method not recognized. Only "
+        err_msg += "PREGENERATED_FILE is currently supported."
+        raise ValueError(err_msg)
 
     logger.info("Leaving psd module.")
     return psd_files
 
 
 def setup_psd_pregenerated(workflow, tags=None):
-    '''
+    """
     Setup CBC workflow to use pregenerated psd files.
     The file given in cp.get('workflow','pregenerated-psd-file-(ifo)') will
     be used as the --psd-file argument to geom_nonspinbank, geom_aligned_bank
@@ -106,41 +112,39 @@ def setup_psd_pregenerated(workflow, tags=None):
         that would be produced in multiple calls to this function.
 
     Returns
-    --------
+    -------
     psd_files : pycbc.workflow.core.FileList
         The FileList holding the gating files
-    '''
+
+    """
     if tags is None:
         tags = []
     psd_files = FileList([])
 
     cp = workflow.cp
     global_seg = workflow.analysis_time
-    file_attrs = {'segs': global_seg, 'tags': tags}
+    file_attrs = {"segs": global_seg, "tags": tags}
 
     # Check for one psd for all ifos
     try:
-        pre_gen_file = cp.get_opt_tags('workflow-psd',
-                        'psd-pregenerated-file', tags)
-        file_attrs['ifos'] = workflow.ifos
+        pre_gen_file = cp.get_opt_tags("workflow-psd", "psd-pregenerated-file", tags)
+        file_attrs["ifos"] = workflow.ifos
         curr_file = resolve_url_to_file(pre_gen_file, attrs=file_attrs)
         psd_files.append(curr_file)
-    except ConfigParser.Error:
+    except configparser.Error:
         # Check for one psd per ifo
         for ifo in workflow.ifos:
             try:
-                pre_gen_file = cp.get_opt_tags('workflow-psd',
-                                'psd-pregenerated-file-%s' % ifo.lower(),
-                                tags)
-                file_attrs['ifos'] = [ifo]
+                pre_gen_file = cp.get_opt_tags(
+                    "workflow-psd", f"psd-pregenerated-file-{ifo.lower()}", tags
+                )
+                file_attrs["ifos"] = [ifo]
                 curr_file = resolve_url_to_file(pre_gen_file, attrs=file_attrs)
                 psd_files.append(curr_file)
 
-            except ConfigParser.Error:
+            except configparser.Error:
                 # It's unlikely, but not impossible, that only some ifos
                 # will have pregenerated PSDs
                 logger.warning("No psd file specified for IFO %s.", ifo)
-                pass
 
     return psd_files
-

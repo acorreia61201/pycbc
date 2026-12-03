@@ -13,34 +13,45 @@
 # with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
-"""This module provides model classes that assume the noise is Gaussian and
+"""
+This module provides model classes that assume the noise is Gaussian and
 introduces a gate to remove given times from the data, using the inpainting
 method to fill the removed part such that it does not enter the likelihood.
 """
 
-from abc import abstractmethod
 import logging
+import shlex
+import warnings
+from abc import abstractmethod
+
 import numpy
 import scipy
-import shlex
 from scipy import special
-import warnings
 
-from pycbc.types import FrequencySeries
-from pycbc.detector import Detector
-from pycbc.pnutils import hybrid_meco_frequency
 from pycbc import types
-from pycbc.waveform.utils import time_from_frequencyseries
-from pycbc.waveform import generator, FailedWaveformError
+from pycbc.detector import Detector
 from pycbc.filter import highpass_fd, highpass_response
-from pycbc.strain.gate import (invert_covariance, toeplitz_inverse,
-                               toeplitz_inverses,
-                               batch_gate_and_paint_fd_array)
-from .gaussian_noise import (BaseGaussianNoise, create_waveform_generator,
-                             catch_waveform_error)
+from pycbc.pnutils import hybrid_meco_frequency
+from pycbc.strain.gate import (
+    batch_gate_and_paint_fd_array,
+    invert_covariance,
+    toeplitz_inverse,
+    toeplitz_inverses,
+)
+from pycbc.types import FrequencySeries
+from pycbc.waveform import FailedWaveformError, generator
+from pycbc.waveform.utils import time_from_frequencyseries
+
 from .base import apply_transforms_to_samples
 from .base_data import BaseDataModel
 from .data_utils import fd_data_from_strain_dict
+from .gaussian_noise import (
+    BaseGaussianNoise,
+    catch_waveform_error,
+    create_waveform_generator,
+)
+
+logger = logging.getLogger(__name__)
 
 
 def _toeplitz_inverses_task(args):
@@ -60,12 +71,11 @@ def _toeplitz_inverses_task(args):
 # the sample an edge lands in. That matters when a time is shared by the
 # gates of different models, such as the submodels of a hierarchical model
 # that split the data at a common time.
-GATE_TIME_RESOLUTION = 2.**-20
+GATE_TIME_RESOLUTION = 2.0**-20
 
 
 def _round_gate_time(time):
-    """Rounds the given time(s) to a multiple of ``GATE_TIME_RESOLUTION``.
-    """
+    """Rounds the given time(s) to a multiple of ``GATE_TIME_RESOLUTION``."""
     return numpy.round(time / GATE_TIME_RESOLUTION) * GATE_TIME_RESOLUTION
 
 
@@ -82,17 +92,19 @@ def _parse_angle(value):
         return float(value)
     except ValueError:
         pass
-    if not set(value.replace('pi', '')) <= set('0123456789.+-*/() e'):
-        raise ValueError(f'unrecognized angle {value!r}')
-    return float(eval(value, {'__builtins__': {}}, {'pi': numpy.pi}))
+    if not set(value.replace("pi", "")) <= set("0123456789.+-*/() e"):
+        raise ValueError(f"unrecognized angle {value!r}")
+    return float(eval(value, {"__builtins__": {}}, {"pi": numpy.pi}))
 
 
 class BaseGatedGaussian(BaseGaussianNoise):
-    r"""Base model for gated gaussian.
+    r"""
+    Base model for gated gaussian.
 
     Provides additional routines for applying a time-domain gate to data.
     See :py:class:`GatedGaussianNoise` for more details.
     """
+
     # Whether the model accounts for the detector response changing over the
     # duration of the signal (e.g., due to the motion of the detectors). If
     # False (the default), the gate times in each detector are obtained by
@@ -102,9 +114,18 @@ class BaseGatedGaussian(BaseGaussianNoise):
     # start and end of the gate are each shifted by the delay at that time.
     _time_varying_response = False
 
-    def __init__(self, variable_params, data, low_frequency_cutoff, psds=None,
-                 high_frequency_cutoff=None, normalize=False,
-                 static_params=None, highpass_waveforms=False, **kwargs):
+    def __init__(
+        self,
+        variable_params,
+        data,
+        low_frequency_cutoff,
+        psds=None,
+        high_frequency_cutoff=None,
+        normalize=False,
+        static_params=None,
+        highpass_waveforms=False,
+        **kwargs,
+    ):
         # we'll want the time-domain data, so store that
         self._td_data = {}
         # cache the overwhitened data
@@ -119,13 +140,12 @@ class BaseGatedGaussian(BaseGaussianNoise):
         self._gate_detectors = {}
         self._det_lognls = {}
         # cache condition number calculations
-        self.check_condition_number = bool(kwargs.get('check-condition-number',
-                                                      False))
+        self.check_condition_number = bool(kwargs.get("check-condition-number", False))
         self._cond = {}
         # cache inpainting options
-        paint_method = kwargs.get('paint_method')
+        paint_method = kwargs.get("paint_method")
         if paint_method is None:
-            paint_method = kwargs.get('paint-method', 'toeplitz')
+            paint_method = kwargs.get("paint-method", "toeplitz")
         self.paint_method = paint_method
         self._cov_matrices = {}
         # cache samples and linear regression for determinant extrapolation
@@ -134,24 +154,29 @@ class BaseGatedGaussian(BaseGaussianNoise):
         # highpass waveforms with the given frequency
         self.highpass_waveforms = highpass_waveforms
         if self.highpass_waveforms:
-            logging.info("Will highpass waveforms at %f Hz",
-                         highpass_waveforms)
+            logger.info("Will highpass waveforms at %f Hz", highpass_waveforms)
         # set up the boiler-plate attributes
         super().__init__(
-            variable_params, data, low_frequency_cutoff, psds=psds,
-            high_frequency_cutoff=high_frequency_cutoff, normalize=normalize,
-            static_params=static_params, **kwargs)
+            variable_params,
+            data,
+            low_frequency_cutoff,
+            psds=psds,
+            high_frequency_cutoff=high_frequency_cutoff,
+            normalize=normalize,
+            static_params=static_params,
+            **kwargs,
+        )
         # the number of prior samples to use to fill the cache of in-painting
         # inverses in the warmup
-        gate_cache_samples = kwargs.get('gate_cache_samples')
+        gate_cache_samples = kwargs.get("gate_cache_samples")
         if gate_cache_samples is None:
-            gate_cache_samples = kwargs.get('gate-cache-samples', 10000)
+            gate_cache_samples = kwargs.get("gate-cache-samples", 10000)
         self.gate_cache_samples = int(gate_cache_samples)
 
     @classmethod
-    def from_config(cls, cp, data_section='data', data=None, psds=None,
-                    **kwargs):
-        """Adds additional keyword arguments based on config file.
+    def from_config(cls, cp, data_section="data", data=None, psds=None, **kwargs):
+        """
+        Adds additional keyword arguments based on config file.
 
         Additional keyword arguments are:
 
@@ -160,15 +185,18 @@ class BaseGatedGaussian(BaseGaussianNoise):
         Also forces ``invpsd-trunc-low-freq-fill-value`` to ``fmin`` if not
         specified.
         """
-        if cp.has_option(data_section, 'strain-high-pass') and \
-            'highpass_waveforms' not in kwargs:
-            kwargs['highpass_waveforms'] = float(cp.get(data_section,
-                                                        'strain-high-pass'))
-        if not cp.has_option(data_section, 'invpsd-trunc-low-freq-fill-value'):
-            cp.set(data_section, 'invpsd-trunc-low-freq-fill-value', 'fmin')
-        return super().from_config(cp, data_section=data_section,
-                                   data=data, psds=psds,
-                                   **kwargs)
+        if (
+            cp.has_option(data_section, "strain-high-pass")
+            and "highpass_waveforms" not in kwargs
+        ):
+            kwargs["highpass_waveforms"] = float(
+                cp.get(data_section, "strain-high-pass")
+            )
+        if not cp.has_option(data_section, "invpsd-trunc-low-freq-fill-value"):
+            cp.set(data_section, "invpsd-trunc-low-freq-fill-value", "fmin")
+        return super().from_config(
+            cp, data_section=data_section, data=data, psds=psds, **kwargs
+        )
 
     @BaseDataModel.data.setter
     def data(self, data):
@@ -184,7 +212,8 @@ class BaseGatedGaussian(BaseGaussianNoise):
 
     @BaseGaussianNoise.psds.setter
     def psds(self, psds):
-        """Sets the psds, and calculates the weight and norm from them.
+        """
+        Sets the psds, and calculates the weight and norm from them.
         The data and the low and high frequency cutoffs must be set first.
         """
         # check that the data has been set
@@ -206,19 +235,18 @@ class BaseGatedGaussian(BaseGaussianNoise):
         for det, d in self._data.items():
             if psds is None:
                 # No psd means assume white PSD
-                p = FrequencySeries(numpy.ones(int(self._N/2+1)),
-                                    delta_f=d.delta_f)
+                p = FrequencySeries(numpy.ones(int(self._N / 2 + 1)), delta_f=d.delta_f)
             else:
                 # copy for storage
                 p = psds[det].copy()
             self._psds[det] = p
             # we'll store the weight to apply to the inner product
-            invp = 1./p
+            invp = 1.0 / p
             self._invpsds[det] = invp
             self._invasds[det] = invp**0.5
             # store the autocorrelation function and covariance matrix for
             # each detector
-            Rss = p.astype(types.complex_same_precision_as(p)).to_timeseries()
+            Rss = p.astype(types.complex_same_precision_as(p)).to_timeseries()  # noqa: N806
             self._Rss[det] = Rss
             # calculate and store the linear regressions to extrapolate
             # determinant values
@@ -227,26 +255,27 @@ class BaseGatedGaussian(BaseGaussianNoise):
         self._overwhitened_data = self.whiten(self.data, 2, inplace=False)
 
     def _set_covfit(self, det):
-        """Sets the fit function for estimating the covariance determinant.
+        """
+        Sets the fit function for estimating the covariance determinant.
 
         This must be called after the PSDs have been set, otherwise a
         ValueError will be raised.
         """
         try:
             p = self.psds[det]
-        except KeyError:
-            raise ValueError("No psd set for detector %s" % det)
+        except KeyError as err:
+            raise ValueError(f"No psd set for detector {det}") from err
         # the covariance matrix is the Toeplitz matrix with first column
         # Rss/2; only the (small) truncated matrices needed for the fit are
         # constructed from it
-        Rss = self._Rss[det]
-        samples, fit = self.logdet_fit(Rss.numpy()/2, p)
+        Rss = self._Rss[det]  # noqa: N806
+        samples, fit = self.logdet_fit(Rss.numpy() / 2, p)
         self._cov_samples[det] = samples
         self._cov_regressions[det] = fit
-        return
 
     def logdet_fit(self, cov_col, p):
-        """Construct a linear regression from a sample of truncated covariance
+        """
+        Construct a linear regression from a sample of truncated covariance
         matrices.
 
         Parameters
@@ -270,26 +299,25 @@ class BaseGatedGaussian(BaseGaussianNoise):
         s = len(cov_col)
         max_size = 8192
         if s > max_size:
-            sample_sizes = [s, max_size, max_size//2, max_size//4]
+            sample_sizes = [s, max_size, max_size // 2, max_size // 4]
         else:
-            sample_sizes = [s, s//2, s//4, s//8]
+            sample_sizes = [s, s // 2, s // 4, s // 8]
         for i in sample_sizes:
             # calculate logdet of the full matrix using circulant eigenvalue
             # approximation
             if i == s:
-                ld = 2*numpy.log(p/(2*p.delta_t)).sum()
+                ld = 2 * numpy.log(p / (2 * p.delta_t)).sum()
                 sample_dets.append(ld)
             # generate three more sample matrices using exact calculations
             else:
                 gate_size = s - i
-                start = (s - gate_size)//2
+                start = (s - gate_size) // 2
                 end = start + gate_size
                 # the covariance matrix with rows and columns start:end
                 # removed; element (j, k) of the full matrix is
                 # cov_col[j-k] for j >= k, and the conjugate of cov_col[k-j]
                 # otherwise (as for scipy.linalg.toeplitz)
-                idx = numpy.concatenate([numpy.arange(start),
-                                         numpy.arange(end, s)])
+                idx = numpy.concatenate([numpy.arange(start), numpy.arange(end, s)])
                 lag = idx[:, None] - idx[None, :]
                 tc = cov_col[abs(lag)]
                 if numpy.iscomplexobj(tc):
@@ -304,7 +332,8 @@ class BaseGatedGaussian(BaseGaussianNoise):
 
     @BaseGaussianNoise.normalize.setter
     def normalize(self, normalize):
-        """Clears the current stats if the normalization state is changed.
+        """
+        Clears the current stats if the normalization state is changed.
 
         If normalize is set to True, the fit to the covariance determinant
         will be calculated if it hasn't yet and PSDs are set.
@@ -319,8 +348,7 @@ class BaseGatedGaussian(BaseGaussianNoise):
                     self._set_covfit(det)
 
     def gate_indices(self, det):
-        """Calculate the indices corresponding to start and end of gate.
-        """
+        """Calculate the indices corresponding to start and end of gate."""
         # get time series start and delta_t
         ts = self.td_data[det]
         # get gate start and length from get_gate_times
@@ -332,7 +360,8 @@ class BaseGatedGaussian(BaseGaussianNoise):
         return lindex, rindex
 
     def det_lognorm(self, det, start_index=None, end_index=None):
-        """Calculate the normalization term from the truncated covariance
+        """
+        Calculate the normalization term from the truncated covariance
         matrix.
 
         Determinant is estimated using a linear fit to logdet vs truncated
@@ -350,29 +379,32 @@ class BaseGatedGaussian(BaseGaussianNoise):
             # call the linear regression
             m, b = self._cov_regressions[det]
             # extrapolate from linear fit
-            ld = m*trunc_size + b
+            ld = m * trunc_size + b
             # full normalization term:
-            lognorm = -0.5*(numpy.log(2*numpy.pi)*trunc_size + ld)
+            lognorm = -0.5 * (numpy.log(2 * numpy.pi) * trunc_size + ld)
             # cache the result
             self._lognorm[(det, start_index, end_index)] = lognorm
         return lognorm
 
     def _nowaveform_handler(self):
-        """Convenience function to set logl values if no waveform generated.
-        """
+        """Convenience function to set logl values if no waveform generated."""
         return -numpy.inf
 
     def _loglr(self):
-        r"""Computes the log likelihood ratio.
+        r"""
+        Computes the log likelihood ratio.
+
         Returns
         -------
         float
             The value of the log likelihood ratio evaluated at the given point.
+
         """
         return self._loglikelihood() - self._lognl()
 
     def whiten(self, data, whiten, inplace=False):
-        """Whitens the given data.
+        """
+        Whitens the given data.
 
         Parameters
         ----------
@@ -391,6 +423,7 @@ class BaseGatedGaussian(BaseGaussianNoise):
         dict :
             Dictionary of FrequencySeries after the requested whitening has
             been applied.
+
         """
         if not inplace:
             data = {det: d.copy() for det, d in data.items()}
@@ -406,7 +439,8 @@ class BaseGatedGaussian(BaseGaussianNoise):
         return data
 
     def invert_covariance(self, det):
-        """Get the uninverted covariance matrix for the model's inverse PSDs.
+        """
+        Get the uninverted covariance matrix for the model's inverse PSDs.
         Once the inverse matrix is calculated for a given gate time in this
         detector, store to cache; future calls of this function will pull from
         that cache instead. If the paint method is ``'gs'``, a
@@ -414,12 +448,12 @@ class BaseGatedGaussian(BaseGaussianNoise):
         the explicit inverse.
         """
         # don't bother with covariance matrix if we're using toeplitz solver
-        if self.paint_method == 'toeplitz':
+        if self.paint_method == "toeplitz":
             return None
         # check if there are cache results for this gate length
         lindex, rindex = self.gate_indices(det)
         try:
-            cov_matrices = self._cov_matrices[int(rindex-lindex)]
+            cov_matrices = self._cov_matrices[int(rindex - lindex)]
         except KeyError:
             cov_matrices = {}
         # check if this det has a precalculated matrix for this gate length
@@ -427,7 +461,7 @@ class BaseGatedGaussian(BaseGaussianNoise):
             invmat = cov_matrices[det]
         except KeyError:
             invpsd = self._invpsds[det]
-            if self.paint_method == 'gs':
+            if self.paint_method == "gs":
                 # set up the Gohberg-Semencul representation of the inverse
                 invmat = toeplitz_inverse(invpsd, lindex, rindex)
             else:
@@ -435,12 +469,13 @@ class BaseGatedGaussian(BaseGaussianNoise):
                 invmat = invert_covariance(invpsd, lindex, rindex)
             cov_matrices[det] = invmat
             # cache results
-            self._cov_matrices[int(rindex-lindex)] = cov_matrices
+            self._cov_matrices[int(rindex - lindex)] = cov_matrices
         return invmat
 
     @abstractmethod
     def get_waveforms(self):
-        """The waveforms generated using the current parameters.
+        """
+        The waveforms generated using the current parameters.
 
         If the waveforms haven't been generated yet, they will be generated,
         resized to the same length as the data, and cached. If the
@@ -451,32 +486,36 @@ class BaseGatedGaussian(BaseGaussianNoise):
         -------
         dict :
             Dictionary of detector names -> waveforms
+
         """
-        pass
 
     @abstractmethod
     def get_gated_waveforms(self):
-        """Generates and gates waveforms using the current parameters.
+        """
+        Generates and gates waveforms using the current parameters.
 
         Returns
         -------
         dict :
             Dictionary of detector names -> FrequencySeries.
+
         """
-        pass
 
     def get_data(self):
-        """Return a copy of the data.
+        """
+        Return a copy of the data.
 
         Returns
         -------
         dict :
             Dictionary of detector names -> FrequencySeries.
+
         """
         return {det: d.copy() for det, d in self.data.items()}
 
     def get_gated_data(self):
-        """Return a copy of the gated data.
+        """
+        Return a copy of the gated data.
 
         The gated data will be cached for faster retrieval.
 
@@ -484,6 +523,7 @@ class BaseGatedGaussian(BaseGaussianNoise):
         -------
         dict :
             Dictionary of detector names -> FrequencySeries.
+
         """
         gate_times = self.get_gate_times()
         out = {}
@@ -501,11 +541,15 @@ class BaseGatedGaussian(BaseGaussianNoise):
                 # doesn't exist yet, or the gate times changed
                 cache.clear()
                 invmat = self.invert_covariance(det)
-                d = d.gate(gatestartdelay + dgatedelay/2,
-                           window=dgatedelay/2, copy=True,
-                           invpsd=invpsd, method='paint',
-                           paint_method=self.paint_method,
-                           paint_invmat=invmat)
+                d = d.gate(
+                    gatestartdelay + dgatedelay / 2,
+                    window=dgatedelay / 2,
+                    copy=True,
+                    invpsd=invpsd,
+                    method="paint",
+                    paint_method=self.paint_method,
+                    paint_invmat=invmat,
+                )
                 dtilde = d.to_frequencyseries()
                 # save for next time
                 cache[gatestartdelay, dgatedelay] = dtilde
@@ -543,30 +587,33 @@ class BaseGatedGaussian(BaseGaussianNoise):
             Pool used to set up the inverses of different detectors in
             parallel. If None, they are set up in serial.
         """
-        if self.paint_method != 'gs':
-            raise ValueError("filling the gate cache is only supported for "
-                             "the gs paint method")
-        refframe = samples.get('tc_ref_frame',
-                               self.static_params.get('tc_ref_frame',
-                                                      'geocentric'))
+        if self.paint_method != "gs":
+            raise ValueError(
+                "filling the gate cache is only supported for the gs paint method"
+            )
+        refframe = samples.get(
+            "tc_ref_frame", self.static_params.get("tc_ref_frame", "geocentric")
+        )
         if not isinstance(refframe, str):
             # a single reference frame is assumed
             refframe = numpy.unique(refframe)
             if len(refframe) != 1:
-                raise ValueError("all samples must have the same "
-                                 "tc_ref_frame")
+                raise ValueError("all samples must have the same tc_ref_frame")
             refframe = str(refframe[0])
         detgates = self._detector_gate_times(samples)
-        params = {'t_gate_start': samples.get('t_gate_start'),
-                  't_gate_end': samples.get('t_gate_end')}
+        params = {
+            "t_gate_start": samples.get("t_gate_start"),
+            "t_gate_end": samples.get("t_gate_end"),
+        }
         if self._needs_sky_gate(detgates):
-            params['ra'] = samples['ra']
-            params['dec'] = samples['dec']
+            params["ra"] = samples["ra"]
+            params["dec"] = samples["dec"]
             if not self._time_varying_response:
-                params['tc'] = samples['tc']
+                params["tc"] = samples["tc"]
         # broadcast everything to the same shape
-        values = [x for x in params.values() if x is not None] + \
-            [x for edges in detgates.values() for x in edges if x is not None]
+        values = [x for x in params.values() if x is not None] + [
+            x for edges in detgates.values() for x in edges if x is not None
+        ]
         shape = numpy.broadcast_shapes(*[numpy.shape(x) for x in values])
 
         def bcast(x):
@@ -574,13 +621,18 @@ class BaseGatedGaussian(BaseGaussianNoise):
                 return None
             return numpy.broadcast_to(numpy.asarray(x, dtype=float), shape)
 
-        detgates = {det: (bcast(start), bcast(end))
-                    for det, (start, end) in detgates.items()}
+        detgates = {
+            det: (bcast(start), bcast(end)) for det, (start, end) in detgates.items()
+        }
         gatetimes = self._get_gate_times(
-            bcast(params['t_gate_start']), bcast(params['t_gate_end']),
-            bcast(params.get('ra')), bcast(params.get('dec')),
-            refframe=refframe, tc=bcast(params.get('tc')),
-            detgates=detgates)
+            bcast(params["t_gate_start"]),
+            bcast(params["t_gate_end"]),
+            bcast(params.get("ra")),
+            bcast(params.get("dec")),
+            refframe=refframe,
+            tc=bcast(params.get("tc")),
+            detgates=detgates,
+        )
         tasks = []
         for det, (start, width) in gatetimes.items():
             # same as gate_indices, i.e., TimeSeries.get_gate_indices
@@ -593,14 +645,18 @@ class BaseGatedGaussian(BaseGaussianNoise):
             rindex = numpy.trunc((gt + window - st) / dt).astype(int)
             lindex = numpy.clip(lindex, 0, None)
             rindex = numpy.clip(rindex, None, len(ts))
-            sizes = set(int(k) for k in numpy.unique(rindex - lindex)
-                        if k > 0)
+            sizes = set(int(k) for k in numpy.unique(rindex - lindex) if k > 0)
             new = [k for k in sizes if det not in self._cov_matrices.get(k, {})]
             if not new:
                 continue
-            logging.info("Setting up the in-painting inverses for %i gate "
-                         "sizes (%i - %i samples) in %s", len(new), min(new),
-                         max(new), det)
+            logger.info(
+                "Setting up the in-painting inverses for %i gate "
+                "sizes (%i - %i samples) in %s",
+                len(new),
+                min(new),
+                max(new),
+                det,
+            )
             tasks.append((det, self._invpsds[det], new))
         if pool is None:
             results = map(_toeplitz_inverses_task, tasks)
@@ -630,24 +686,25 @@ class BaseGatedGaussian(BaseGaussianNoise):
             Pool used to parallelize the set up over detectors.
         """
         nsamples = self.gate_cache_samples
-        if self.paint_method != 'gs' or nsamples <= 0:
+        if self.paint_method != "gs" or nsamples <= 0:
             return
-        if 'gatefunc' in self.variable_params or \
-                self.static_params.get('gatefunc') is not None:
-            logging.info("The gate times depend on the waveform, so not "
-                         "filling the gate cache")
+        if (
+            "gatefunc" in self.variable_params
+            or self.static_params.get("gatefunc") is not None
+        ):
+            logger.info(
+                "The gate times depend on the waveform, so not filling the gate cache"
+            )
             return
         if not self.variable_params:
-            logging.debug("No variable parameters, so not filling the gate "
-                          "cache")
+            logger.debug("No variable parameters, so not filling the gate cache")
             return
         try:
             draws = self.prior_rvs(size=nsamples)
         except AttributeError:
-            logging.debug("No prior, so not filling the gate cache")
+            logger.debug("No prior, so not filling the gate cache")
             return
-        logging.info("Filling the gate cache using %i samples from the "
-                     "prior", nsamples)
+        logger.info("Filling the gate cache using %i samples from the prior", nsamples)
         if self.sampling_transforms is not None:
             draws = self.sampling_transforms.apply(draws, inverse=True)
         samples = {p: draws[p] for p in draws.fieldnames}
@@ -655,15 +712,18 @@ class BaseGatedGaussian(BaseGaussianNoise):
             samples.setdefault(p, val)
         try:
             if self.waveform_transforms is not None:
-                samples = apply_transforms_to_samples(
-                    samples, self.waveform_transforms)
+                samples = apply_transforms_to_samples(samples, self.waveform_transforms)
             self.fill_gate_cache(samples, pool=pool)
         except (KeyError, ValueError, TypeError) as err:
-            logging.info("The gate times could not be determined from the "
-                         "prior (%s), so not filling the gate cache", err)
+            logger.info(
+                "The gate times could not be determined from the "
+                "prior (%s), so not filling the gate cache",
+                err,
+            )
 
     def get_gate_times(self):
-        """Gets the time to apply a gate based on the current sky position.
+        """
+        Gets the time to apply a gate based on the current sky position.
 
         If the parameter ``gatefunc`` is set to ``'hmeco'``, the gate times
         will be calculated based on the hybrid MECO of the given set of
@@ -693,41 +753,43 @@ class BaseGatedGaussian(BaseGaussianNoise):
         -------
         dict :
             Dictionary of detector names -> (gate start, gate width)
+
         """
         params = self.current_params
         try:
-            gatefunc = self.current_params['gatefunc']
+            gatefunc = self.current_params["gatefunc"]
         except KeyError:
             gatefunc = None
-        if gatefunc == 'hmeco':
+        if gatefunc == "hmeco":
             return self.get_gate_times_hmeco()
         detgates = self._detector_gate_times(params)
-        gatestart = params.get('t_gate_start')
-        gateend = params.get('t_gate_end')
+        gatestart = params.get("t_gate_start")
+        gateend = params.get("t_gate_end")
         ra = dec = tc = None
         if self._needs_sky_gate(detgates):
             # we'll need the sky location for determining time shifts
-            ra = params['ra']
-            dec = params['dec']
+            ra = params["ra"]
+            dec = params["dec"]
             # and the coalescence time, unless the response is time varying
             if not self._time_varying_response:
-                tc = params['tc']
+                tc = params["tc"]
         # try to get from cache
-        key = (gatestart, gateend, ra, dec, tc,
-               tuple(sorted(detgates.items())))
+        key = (gatestart, gateend, ra, dec, tc, tuple(sorted(detgates.items())))
         try:
             gatetimes = self._gatetimes[key]
         except KeyError:
             # doesn't exist, or parameters have changed, recalculate
             self._gatetimes.clear()
-            gatetimes = self._get_gate_times(gatestart, gateend, ra, dec,
-                                             tc=tc, detgates=detgates)
+            gatetimes = self._get_gate_times(
+                gatestart, gateend, ra, dec, tc=tc, detgates=detgates
+            )
             self._gatetimes[key] = gatetimes
         # check if the inpainting is numerically stable
         if self.check_condition_number:
             for det, d in self.td_data.items():
-                lindex, rindex = d.get_gate_indices(gatetimes[det][0],
-                                                    gatetimes[det][1]/2.)
+                lindex, rindex = d.get_gate_indices(
+                    gatetimes[det][0], gatetimes[det][1] / 2.0
+                )
                 self.condition_number(det, lindex, rindex)
         return gatetimes
 
@@ -749,8 +811,8 @@ class BaseGatedGaussian(BaseGaussianNoise):
         """
         detgates = {}
         for det in self._invpsds:
-            start = params.get(f't_gate_start_{det.lower()}')
-            end = params.get(f't_gate_end_{det.lower()}')
+            start = params.get(f"t_gate_start_{det.lower()}")
+            end = params.get(f"t_gate_end_{det.lower()}")
             if start is not None or end is not None:
                 detgates[det] = (start, end)
         return detgates
@@ -759,12 +821,17 @@ class BaseGatedGaussian(BaseGaussianNoise):
         """Whether any detector has an edge of its gate that is not given by
         the per-detector gate times ``detgates``, and so must be shifted into
         the detector's frame using the sky location."""
-        return any(edge is None for det in self._invpsds
-                   for edge in detgates.get(det, (None, None)))
+        return any(
+            edge is None
+            for det in self._invpsds
+            for edge in detgates.get(det, (None, None))
+        )
 
-    def _get_gate_times(self, gatestart, gateend, ra, dec, refframe=None,
-                        tc=None, detgates=None):
-        """Calculates the gate times in each detector.
+    def _get_gate_times(
+        self, gatestart, gateend, ra, dec, refframe=None, tc=None, detgates=None
+    ):
+        """
+        Calculates the gate times in each detector.
 
         The times may also be arrays, in which case arrays are returned.
 
@@ -812,20 +879,24 @@ class BaseGatedGaussian(BaseGaussianNoise):
         -------
         dict :
             Dictionary of detector names -> (gate start, gate width)
+
         """
         if detgates is None:
             detgates = {}
         if refframe is None:
-            refframe = self.current_params.get('tc_ref_frame', 'geocentric')
+            refframe = self.current_params.get("tc_ref_frame", "geocentric")
         gatetimes = {}
         for det in self._invpsds:
             start, end = detgates.get(det, (None, None))
-            if start is None and gatestart is None or \
-                    end is None and gateend is None:
-                raise ValueError(f"no gate times given for {det}; need "
-                                 f"t_gate_start (t_gate_end) or "
-                                 f"t_gate_start_{det.lower()} "
-                                 f"(t_gate_end_{det.lower()})")
+            if (start is None and gatestart is None) or (
+                end is None and gateend is None
+            ):
+                raise ValueError(
+                    f"no gate times given for {det}; need "
+                    f"t_gate_start (t_gate_end) or "
+                    f"t_gate_start_{det.lower()} "
+                    f"(t_gate_end_{det.lower()})"
+                )
             if start is None or end is None:
                 try:
                     thisdet = self._gate_detectors[det]
@@ -843,7 +914,7 @@ class BaseGatedGaussian(BaseGaussianNoise):
             elif start is None and end is None:
                 # shift the gate by the delay at tc; the width is unchanged
                 if tc is None:
-                    tc = self.current_params['tc']
+                    tc = self.current_params["tc"]
                 delay = thisdet.arrival_time_delay(tc, ra, dec, refframe)
                 gatestartdelay = _round_gate_time(gatestart + delay)
                 dgatedelay = _round_gate_time(gateend - gatestart)
@@ -851,7 +922,7 @@ class BaseGatedGaussian(BaseGaussianNoise):
                 # shift the edge that is not given by the delay at tc
                 if start is None or end is None:
                     if tc is None:
-                        tc = self.current_params['tc']
+                        tc = self.current_params["tc"]
                     delay = thisdet.arrival_time_delay(tc, ra, dec, refframe)
                     if start is None:
                         start = gatestart + delay
@@ -863,46 +934,49 @@ class BaseGatedGaussian(BaseGaussianNoise):
         return gatetimes
 
     def get_gate_times_hmeco(self):
-        """Gets the time to apply a gate based on the current sky position.
+        """
+        Gets the time to apply a gate based on the current sky position.
 
         Returns
         -------
         dict :
             Dictionary of detector names -> (gate start, gate width)
+
         """
         # generate the template waveform
         wfs = self.get_waveforms()
         # get waveform parameters
         params = self.current_params
-        spin1 = params['spin1z']
-        spin2 = params['spin2z']
+        spin1 = params["spin1z"]
+        spin2 = params["spin2z"]
         # gate input for ringdown analysis which consideres a start time
         # and an end time
-        dgate = params['gate_window']
-        meco_f = hybrid_meco_frequency(params['mass1'], params['mass2'], spin1,
-                                       spin2)
+        dgate = params["gate_window"]
+        meco_f = hybrid_meco_frequency(params["mass1"], params["mass2"], spin1, spin2)
         # figure out the gate times
         gatetimes = {}
         for det, h in wfs.items():
             invpsd = self._invpsds[det]
             h.resize(len(invpsd))
             ht = h.to_timeseries()
-            f_low = int((self._f_lower[det]+1)/h.delta_f)
+            f_low = int((self._f_lower[det] + 1) / h.delta_f)
             sample_freqs = h.sample_frequencies[f_low:].numpy()
             f_idx = numpy.where(sample_freqs <= meco_f)[0][-1]
             # find time corresponding to meco frequency
             t_from_freq = time_from_frequencyseries(
-                h[f_low:], sample_frequencies=sample_freqs)
+                h[f_low:], sample_frequencies=sample_freqs
+            )
             if t_from_freq[f_idx] > 0:
                 gatestartdelay = t_from_freq[f_idx] + float(t_from_freq.epoch)
             else:
                 gatestartdelay = t_from_freq[f_idx] + ht.sample_times[-1]
-            gatestartdelay = min(gatestartdelay, params['t_gate_start'])
+            gatestartdelay = min(gatestartdelay, params["t_gate_start"])
             gatetimes[det] = (gatestartdelay, dgate)
         return gatetimes
 
     def condition_number(self, det, lindex, rindex):
-        """Calculate the condition number associated with the inverse
+        """
+        Calculate the condition number associated with the inverse
         covariance matrix used to gate and inpaint. Throws a warning if the
         condition number is greater than 1e16.
 
@@ -920,17 +994,15 @@ class BaseGatedGaussian(BaseGaussianNoise):
         float :
             The condition number of the inverse covariance matrix constructed
             from the inverse PSD with the given gate length.
+
         """
         gate_idx_len = int(rindex - lindex)
-        if gate_idx_len not in self._cond.keys():
-            conds = {}
-        else:
-            conds = self._cond[gate_idx_len]
-        if det not in conds.keys():
+        conds = self._cond.get(gate_idx_len, {})
+        if det not in conds:
             # construct the matrix
             invpsd = self._invpsds[det]
-            tdfilter = invpsd.astype('complex').to_timeseries() * invpsd.delta_t
-            mat = scipy.linalg.toeplitz(tdfilter[:rindex-lindex])
+            tdfilter = invpsd.astype("complex").to_timeseries() * invpsd.delta_t
+            mat = scipy.linalg.toeplitz(tdfilter[: rindex - lindex])
             rcond = numpy.linalg.cond(mat)
             # cache the value
             conds[det] = rcond
@@ -939,15 +1011,17 @@ class BaseGatedGaussian(BaseGaussianNoise):
             # pull from cache
             rcond = self._cond[gate_idx_len][det]
         if rcond >= 1e16:
-            warnings.warn(f'Condition number of inverse covariance matrix is '
-                      f'{rcond}; inpainting may be numerically unstable')
+            warnings.warn(
+                f"Condition number of inverse covariance matrix is "
+                f"{rcond}; inpainting may be numerically unstable",
+                stacklevel=1,
+            )
         return rcond
 
     def _lognl(self):
-        """Calculates the log of the noise likelihood.
-        """
+        """Calculates the log of the noise likelihood."""
         # clear variables
-        lognl = 0.
+        lognl = 0.0
         self._det_lognls.clear()
         # get the times of the gates
         gate_times = self.get_gate_times()
@@ -962,11 +1036,15 @@ class BaseGatedGaussian(BaseGaussianNoise):
             # gate the data
             data = self.td_data[det]
             invmat = self.invert_covariance(det)
-            gated_dt = data.gate(gatestartdelay + dgatedelay/2,
-                                 window=dgatedelay/2, copy=True,
-                                 invpsd=invpsd, method='paint',
-                                 paint_method=self.paint_method,
-                                 paint_invmat=invmat)
+            gated_dt = data.gate(
+                gatestartdelay + dgatedelay / 2,
+                window=dgatedelay / 2,
+                copy=True,
+                invpsd=invpsd,
+                method="paint",
+                paint_method=self.paint_method,
+                paint_invmat=invmat,
+            )
             # convert to the frequency series
             gated_d = gated_dt.to_frequencyseries()
             # overwhiten
@@ -974,7 +1052,7 @@ class BaseGatedGaussian(BaseGaussianNoise):
             d = self.data[det]
             # inner product
             ip = 4 * invpsd.delta_f * d[slc].inner(gated_d[slc]).real  # <d, d>
-            dd = norm - 0.5*ip
+            dd = norm - 0.5 * ip
             # store
             self._det_lognls[det] = dd
             lognl += dd
@@ -982,13 +1060,14 @@ class BaseGatedGaussian(BaseGaussianNoise):
 
     def det_lognl(self, det):
         # make sure lognl has been called
-        _ = self._trytoget('lognl', self._lognl)
+        _ = self._trytoget("lognl", self._lognl)
         # the det_lognls dict should have been updated, so can call it now
         return self._det_lognls[det]
 
     @staticmethod
     def _fd_data_from_strain_dict(opts, strain_dict, psd_strain_dict):
-        """Wrapper around :py:func:`data_utils.fd_data_from_strain_dict`.
+        """
+        Wrapper around :py:func:`data_utils.fd_data_from_strain_dict`.
 
         Ensures that if the PSD is estimated from data, the inverse spectrum
         truncation uses a Hann window. Sets the low frequency cutoff for the
@@ -996,22 +1075,23 @@ class BaseGatedGaussian(BaseGaussianNoise):
         """
         if opts.psd_inverse_length and opts.invpsd_trunc_method is None:
             # make sure invpsd truncation is set to hanning
-            logging.info("Using Hann window to truncate inverse PSD")
-            opts.invpsd_trunc_method = 'hann'
+            logger.info("Using Hann window to truncate inverse PSD")
+            opts.invpsd_trunc_method = "hann"
         # set low frequency cutoff for PSDs
         if opts.psd_low_frequency_cutoff is None:
             opts.psd_low_frequency_cutoff = {}
         for d, lfs in opts.low_frequency_cutoff.items():
             if d not in opts.psd_low_frequency_cutoff:
                 # set to half the model's likelihood cutoffs
-                logging.info(f"Setting low frequency cutoff of {d} PSD to "
-                             f"{lfs/2.}")
-                opts.psd_low_frequency_cutoff[d] = lfs/2.
-        out = fd_data_from_strain_dict(opts, strain_dict, psd_strain_dict)
-        return out
+                logger.info(
+                    "Setting low frequency cutoff of %s PSD to %s", d, lfs / 2.0
+                )
+                opts.psd_low_frequency_cutoff[d] = lfs / 2.0
+        return fd_data_from_strain_dict(opts, strain_dict, psd_strain_dict)
 
     def write_metadata(self, fp, group=None):
-        """Adds writing the psds, and analyzed detectors.
+        """
+        Adds writing the psds, and analyzed detectors.
 
         The analyzed detectors, their analysis segments, and the segments
         used for psd estimation are written as
@@ -1028,36 +1108,36 @@ class BaseGatedGaussian(BaseGaussianNoise):
             If provided, the metadata will be written to the attrs specified
             by group, i.e., to ``fp[group].attrs``. Otherwise, metadata is
             written to the top-level attrs (``fp.attrs``).
+
         """
         BaseDataModel.write_metadata(self, fp, group=group)
         attrs = fp.getattrs(group=group)
         # write the analyzed detectors and times
-        attrs['analyzed_detectors'] = self.detectors
+        attrs["analyzed_detectors"] = self.detectors
         # store fitting values here
         for det, data in self.data.items():
-            key = '{}_analysis_segment'.format(det)
+            key = f"{det}_analysis_segment"
             attrs[key] = [float(data.start_time), float(data.end_time)]
             # store covariance determinant extrapolation info (checkpoint)
             if self.normalize:
-                attrs['{}_cov_sample'.format(det)] = self._cov_samples[det]
-                attrs['{}_cov_regression'.format(det)] = \
-                    self._cov_regressions[det]
+                attrs[f"{det}_cov_sample"] = self._cov_samples[det]
+                attrs[f"{det}_cov_regression"] = self._cov_regressions[det]
         if self._psds is not None and not self.no_save_data:
             fp.write_psd(self._psds, group=group)
         # write the times used for psd estimation (if they were provided)
         for det in self.psd_segments:
-            key = '{}_psd_segment'.format(det)
+            key = f"{det}_psd_segment"
             attrs[key] = list(map(float, self.psd_segments[det]))
         # save the frequency cutoffs
         for det in self.detectors:
-            attrs['{}_likelihood_low_freq'.format(det)] = self._f_lower[det]
+            attrs[f"{det}_likelihood_low_freq"] = self._f_lower[det]
             if self._f_upper[det] is not None:
-                attrs['{}_likelihood_high_freq'.format(det)] = \
-                    self._f_upper[det]
+                attrs[f"{det}_likelihood_high_freq"] = self._f_upper[det]
 
 
 class GatedGaussianNoise(BaseGatedGaussian):
-    r"""Model that applies a time domain gate, assuming stationary Gaussian
+    r"""
+    Model that applies a time domain gate, assuming stationary Gaussian
     noise.
 
     The gate start and end times are set by providing ``t_gate_start`` and
@@ -1077,22 +1157,40 @@ class GatedGaussianNoise(BaseGatedGaussian):
         use this model for fixed gate times.
 
     """
-    name = 'gated_gaussian_noise'
 
-    def __init__(self, variable_params, data, low_frequency_cutoff, psds=None,
-                 high_frequency_cutoff=None, normalize=False,
-                 static_params=None, **kwargs):
+    name = "gated_gaussian_noise"
+
+    def __init__(
+        self,
+        variable_params,
+        data,
+        low_frequency_cutoff,
+        psds=None,
+        high_frequency_cutoff=None,
+        normalize=False,
+        static_params=None,
+        **kwargs,
+    ):
         # set up the boiler-plate attributes
         super().__init__(
-            variable_params, data, low_frequency_cutoff, psds=psds,
-            high_frequency_cutoff=high_frequency_cutoff, normalize=normalize,
-            static_params=static_params, **kwargs)
+            variable_params,
+            data,
+            low_frequency_cutoff,
+            psds=psds,
+            high_frequency_cutoff=high_frequency_cutoff,
+            normalize=normalize,
+            static_params=static_params,
+            **kwargs,
+        )
         # create the waveform generator
         self.waveform_generator = create_waveform_generator(
-            self.variable_params, self.data,
+            self.variable_params,
+            self.data,
             waveform_transforms=self.waveform_transforms,
             recalibration=self.recalibration,
-            gates=self.gates, **self.static_params)
+            gates=self.gates,
+            **self.static_params,
+        )
 
     @property
     def _extra_stats(self):
@@ -1101,7 +1199,8 @@ class GatedGaussianNoise(BaseGatedGaussian):
 
     @catch_waveform_error
     def _loglikelihood(self):
-        r"""Computes the log likelihood after removing the power within the
+        r"""
+        Computes the log likelihood after removing the power within the
         given time window,
 
         .. math::
@@ -1114,12 +1213,13 @@ class GatedGaussianNoise(BaseGatedGaussian):
         -------
         float
             The value of the log likelihood.
+
         """
         # generate the template waveform
         wfs = self.get_waveforms()
         # get the times of the gates
         gate_times = self.get_gate_times()
-        logl = 0.
+        logl = 0.0
         for det, h in wfs.items():
             invpsd = self._invpsds[det]
             start_index, end_index = self.gate_indices(det)
@@ -1134,48 +1234,53 @@ class GatedGaussianNoise(BaseGatedGaussian):
             res = data - ht
             rtilde = res.to_frequencyseries()
             invmat = self.invert_covariance(det)
-            gated_res = res.gate(gatestartdelay + dgatedelay/2,
-                                 window=dgatedelay/2, copy=True,
-                                 invpsd=invpsd, method='paint',
-                                 paint_method=self.paint_method,
-                                 paint_invmat=invmat)
+            gated_res = res.gate(
+                gatestartdelay + dgatedelay / 2,
+                window=dgatedelay / 2,
+                copy=True,
+                invpsd=invpsd,
+                method="paint",
+                paint_method=self.paint_method,
+                paint_invmat=invmat,
+            )
             gated_rtilde = gated_res.to_frequencyseries()
             # overwhiten
             gated_rtilde *= invpsd
             rr = 4 * invpsd.delta_f * rtilde[slc].inner(gated_rtilde[slc]).real
-            logl += norm - 0.5*rr
+            logl += norm - 0.5 * rr
         return float(logl)
 
     @property
     def _extra_stats(self):
-        """Adds ``loglr``, plus ``cplx_loglr`` and ``optimal_snrsq`` in each
-        detector."""
-        return ['loglr', 'maxl_phase'] + ['{}_optimal_snrsq'.format(det) for det in self._data]
+        """
+        Adds ``loglr``, plus ``cplx_loglr`` and ``optimal_snrsq`` in each
+        detector.
+        """
+        return ["loglr", "maxl_phase"] + [f"{det}_optimal_snrsq" for det in self._data]
 
     def _nowaveform_loglr(self):
-        """Convenience function to set loglr values if no waveform generated.
-        """
-        setattr(self._current_stats, 'loglikelihood', -numpy.inf)
+        """Convenience function to set loglr values if no waveform generated."""
+        self._current_stats.loglikelihood = -numpy.inf
         # maxl phase doesn't exist, so set it to nan
-        setattr(self._current_stats, 'maxl_phase', numpy.nan)
+        self._current_stats.maxl_phase = numpy.nan
         for det in self._data:
             # snr can't be < 0 by definition, so return 0
-            setattr(self._current_stats, '{}_optimal_snrsq'.format(det), 0.)
+            setattr(self._current_stats, f"{det}_optimal_snrsq", 0.0)
         return -numpy.inf
 
     @property
     def multi_signal_support(self):
-        """ The list of classes that this model supports in a multi-signal
+        """
+        The list of classes that this model supports in a multi-signal
         likelihood
         """
         return [type(self)]
 
     def multi_loglikelihood(self, models):
-        """ Calculate a multi-model (signal) likelihood
-        """
+        """Calculate a multi-model (signal) likelihood"""
         # Generate the waveforms for each submodel
         wfs = []
-        for m in models + [self]:
+        for m in [*models, self]:
             wf = m.get_waveforms()
             wfs.append(wf)
 
@@ -1214,18 +1319,23 @@ class GatedGaussianNoise(BaseGatedGaussian):
             gate_times = self.get_gate_times()
             gatestartdelay, dgatedelay = gate_times[det]
             invmat = self.invert_covariance(det)
-            ht = ht.gate(gatestartdelay + dgatedelay/2,
-                         window=dgatedelay/2, copy=False,
-                         invpsd=invpsd, method='paint',
-                         paint_method=self.paint_method,
-                         paint_invmat=invmat)
+            ht = ht.gate(
+                gatestartdelay + dgatedelay / 2,
+                window=dgatedelay / 2,
+                copy=False,
+                invpsd=invpsd,
+                method="paint",
+                paint_method=self.paint_method,
+                paint_invmat=invmat,
+            )
             h = ht.to_frequencyseries()
             out[det] = h
         return out
 
 
 class GatedGaussianMargPol(BaseGatedGaussian):
-    r"""Gated gaussian model with numerical marginalization over polarization.
+    r"""
+    Gated gaussian model with numerical marginalization over polarization.
 
     This implements the GatedGaussian likelihood with an explicit numerical
     marginalization over polarization angle. This is accomplished using
@@ -1234,29 +1344,47 @@ class GatedGaussianMargPol(BaseGatedGaussian):
     The 'polarization_samples' argument can be passed to set an alternate
     number of integration points.
     """
-    name = 'gated_gaussian_margpol'
 
-    def __init__(self, variable_params, data, low_frequency_cutoff, psds=None,
-                 high_frequency_cutoff=None, normalize=False, 
-                 static_params=None,
-                 polarization_samples=1000, **kwargs):
+    name = "gated_gaussian_margpol"
+
+    def __init__(
+        self,
+        variable_params,
+        data,
+        low_frequency_cutoff,
+        psds=None,
+        high_frequency_cutoff=None,
+        normalize=False,
+        static_params=None,
+        polarization_samples=1000,
+        **kwargs,
+    ):
         # set up the boiler-plate attributes
         super().__init__(
-            variable_params, data, low_frequency_cutoff, psds=psds,
-            high_frequency_cutoff=high_frequency_cutoff, normalize=normalize,
-            static_params=static_params, **kwargs)
+            variable_params,
+            data,
+            low_frequency_cutoff,
+            psds=psds,
+            high_frequency_cutoff=high_frequency_cutoff,
+            normalize=normalize,
+            static_params=static_params,
+            **kwargs,
+        )
         # the polarization parameters
         self.polarization_samples = int(polarization_samples)
-        self.pol = numpy.linspace(0, 2*numpy.pi, self.polarization_samples,
-                                  endpoint=False)
+        self.pol = numpy.linspace(
+            0, 2 * numpy.pi, self.polarization_samples, endpoint=False
+        )
         self.dets = {}
         # create the waveform generator
         self.waveform_generator = create_waveform_generator(
-            self.variable_params, self.data,
+            self.variable_params,
+            self.data,
             waveform_transforms=self.waveform_transforms,
             recalibration=self.recalibration,
             generator_class=generator.FDomainDetFrameTwoPolGenerator,
-            **self.static_params)
+            **self.static_params,
+        )
 
     def get_waveforms(self):
         if self._current_wfs is not None:
@@ -1287,64 +1415,72 @@ class GatedGaussianMargPol(BaseGatedGaussian):
             for h in wfs[det]:
                 ht = h.to_timeseries()
                 invmat = self.invert_covariance(det)
-                ht = ht.gate(gatestartdelay + dgatedelay/2,
-                             window=dgatedelay/2, copy=False,
-                             invpsd=invpsd, method='paint',
-                             paint_method=self.paint_method,
-                             paint_invmat=invmat)
+                ht = ht.gate(
+                    gatestartdelay + dgatedelay / 2,
+                    window=dgatedelay / 2,
+                    copy=False,
+                    invpsd=invpsd,
+                    method="paint",
+                    paint_method=self.paint_method,
+                    paint_invmat=invmat,
+                )
                 h = ht.to_frequencyseries()
                 pols.append(h)
             out[det] = tuple(pols)
         return out
 
     def get_gate_times_hmeco(self):
-        """Gets the time to apply a gate based on the current sky position.
+        """
+        Gets the time to apply a gate based on the current sky position.
+
         Returns
         -------
         dict :
             Dictionary of detector names -> (gate start, gate width)
+
         """
         # generate the template waveform
         wfs = self.get_waveforms()
         # get waveform parameters
         params = self.current_params
-        spin1 = params['spin1z']
-        spin2 = params['spin2z']
+        spin1 = params["spin1z"]
+        spin2 = params["spin2z"]
         # gate input for ringdown analysis which consideres a start time
         # and an end time
-        dgate = params['gate_window']
-        meco_f = hybrid_meco_frequency(params['mass1'], params['mass2'], spin1,
-                                       spin2)
+        dgate = params["gate_window"]
+        meco_f = hybrid_meco_frequency(params["mass1"], params["mass2"], spin1, spin2)
         # figure out the gate times
         gatetimes = {}
         # for now only calculating time from plus polarization; should be all
         # that's necessary
-        for det, (hp, hc) in wfs.items():
+        for det, (hp, _) in wfs.items():
             invpsd = self._invpsds[det]
             hp.resize(len(invpsd))
             ht = hp.to_timeseries()
-            f_low = int((self._f_lower[det]+1)/hp.delta_f)
+            f_low = int((self._f_lower[det] + 1) / hp.delta_f)
             sample_freqs = hp.sample_frequencies[f_low:].numpy()
             f_idx = numpy.where(sample_freqs <= meco_f)[0][-1]
             # find time corresponding to meco frequency
             t_from_freq = time_from_frequencyseries(
-                hp[f_low:], sample_frequencies=sample_freqs)
+                hp[f_low:], sample_frequencies=sample_freqs
+            )
             if t_from_freq[f_idx] > 0:
                 gatestartdelay = t_from_freq[f_idx] + float(t_from_freq.epoch)
             else:
                 gatestartdelay = t_from_freq[f_idx] + ht.sample_times[-1]
-            gatestartdelay = min(gatestartdelay, params['t_gate_start'])
+            gatestartdelay = min(gatestartdelay, params["t_gate_start"])
             gatetimes[det] = (gatestartdelay, dgate)
         return gatetimes
 
     @property
     def _extra_stats(self):
         """Adds the maxL polarization and corresponding likelihood."""
-        return ['maxl_polarization', 'maxl_logl']
+        return ["maxl_polarization", "maxl_logl"]
 
     @catch_waveform_error
     def _loglikelihood(self):
-        r"""Computes the log likelihood after removing the power within the
+        r"""
+        Computes the log likelihood after removing the power within the
         given time window,
 
         .. math::
@@ -1357,6 +1493,7 @@ class GatedGaussianMargPol(BaseGatedGaussian):
         -------
         float
             The value of the log likelihood.
+
         """
         # generate the template waveform
         wfs = self.get_waveforms()
@@ -1364,12 +1501,12 @@ class GatedGaussianMargPol(BaseGatedGaussian):
         gated_wfs = self.get_gated_waveforms()
         gated_data = self.get_gated_data()
         # cycle over
-        loglr = 0.
-        lognl = 0.
-        refframe = self.current_params.get('tc_ref_frame', 'geocentric')
-        ref_tc = self.current_params['tc']
-        ra = self.current_params['ra']
-        dec = self.current_params['dec']
+        loglr = 0.0
+        lognl = 0.0
+        refframe = self.current_params.get("tc_ref_frame", "geocentric")
+        ref_tc = self.current_params["tc"]
+        ra = self.current_params["ra"]
+        dec = self.current_params["dec"]
         for det, (hp, hc) in wfs.items():
             # get the antenna patterns
             if det not in self.dets:
@@ -1391,8 +1528,8 @@ class GatedGaussianMargPol(BaseGatedGaussian):
             d = self._overwhitened_data[det]
             # overwhiten the hp and hc
             invpsd = self._invpsds[det]
-            hp = hp*invpsd
-            hc = hc*invpsd
+            hp = hp * invpsd
+            hc = hc * invpsd
             # get the various gated inner products
             hpd = hp[slc].inner(gated_d[slc]).real  # <hp, d>
             hcd = hc[slc].inner(gated_d[slc]).real  # <hc, d>
@@ -1406,37 +1543,37 @@ class GatedGaussianMargPol(BaseGatedGaussian):
             # since the antenna patterns are real,
             # <h, d>/2 + <d, h>/2 = fp*(<hp, d>/2 + <d, hp>/2)
             #                     + fc*(<hc, d>/2 + <d, hc>/2)
-            hd = fp*(hpd + dhp) + fc*(hcd + dhc)
+            hd = fp * (hpd + dhp) + fc * (hcd + dhc)
             # <h, h>/2 = <fp*hp + fc*hc, fp*hp + fc*hc>/2
             #          = fp*fp*<hp, hp>/2 + fc*fc*<hc, hc>/2
             #            + fp*fc*<hp, hc>/2 + fc*fp*<hc, hp>/2
-            hh = fp*fp*hphp + fc*fc*hchc + fp*fc*(hphc + hchp)
+            hh = fp * fp * hphp + fc * fc * hchc + fp * fc * (hphc + hchp)
             # sum up; note that the factor is 2df instead of 4df to account
             # for the factor of 1/2
-            loglr += norm + 2*invpsd.delta_f*(hd - hh)
+            loglr += norm + 2 * invpsd.delta_f * (hd - hh)
             lognl += -2 * invpsd.delta_f * dd
         # store the maxl polarization
         idx = loglr.argmax()
-        setattr(self._current_stats, 'maxl_polarization', self.pol[idx])
-        setattr(self._current_stats, 'maxl_logl', loglr[idx] + lognl)
+        self._current_stats.maxl_polarization = self.pol[idx]
+        self._current_stats.maxl_logl = loglr[idx] + lognl
         # compute the marginalized log likelihood
         marglogl = special.logsumexp(loglr) + lognl - numpy.log(len(self.pol))
         return float(marglogl)
 
     @property
     def multi_signal_support(self):
-        """ The list of classes that this model supports in a multi-signal
+        """
+        The list of classes that this model supports in a multi-signal
         likelihood
         """
         return [type(self)]
 
     @catch_waveform_error
     def multi_loglikelihood(self, models):
-        """ Calculate a multi-model (signal) likelihood
-        """
+        """Calculate a multi-model (signal) likelihood"""
         # Generate the waveforms for each submodel
         wfs = []
-        for m in models + [self]:
+        for m in [*models, self]:
             wf = m.get_waveforms()
             wfs.append(wf)
 
@@ -1451,18 +1588,21 @@ class GatedGaussianMargPol(BaseGatedGaussian):
             wfs[det][0] = wfs[det][0].copy().resize(mlen)
             wfs[det][1] = wfs[det][1].copy().resize(mlen)
             # combine waveforms
-            combine[det] = (sum([x[det][0] for x in wfs]), sum([x[det][1]
-                                 for x in wfs]))
+            combine[det] = (
+                sum([x[det][0] for x in wfs]),
+                sum([x[det][1] for x in wfs]),
+            )
 
         self._current_wfs = combine
         return self._loglikelihood()
 
 
 class GatedGaussianMargPhase(BaseGatedGaussian):
-    r"""Gated Gaussian noise model that analytically marginalizes over the
+    r"""
+    Gated Gaussian noise model that analytically marginalizes over the
     phase of a signal.
 
-    The phase to be marginalized over is specified by the user using the 
+    The phase to be marginalized over is specified by the user using the
     `ref_phase` argument. If a model consists of multiple modes each with their
     own phase, only the reference phase is marginalized over. All phases must
     be specified with the `phase_names` argument. This can be passed as a list
@@ -1478,57 +1618,81 @@ class GatedGaussianMargPhase(BaseGatedGaussian):
     respectively. The number of integration points can be controlled via the
     `phase_samples` argument.
     """
-    name = 'gated_gaussian_margphase'
 
-    def __init__(self, variable_params, data, low_frequency_cutoff, psds=None,
-                 high_frequency_cutoff=None, normalize=False,
-                 static_params=None,
-                 phase_samples=500000, phase_names=None,
-                 ref_phase=None, **kwargs):
+    name = "gated_gaussian_margphase"
+
+    def __init__(
+        self,
+        variable_params,
+        data,
+        low_frequency_cutoff,
+        psds=None,
+        high_frequency_cutoff=None,
+        normalize=False,
+        static_params=None,
+        phase_samples=500000,
+        phase_names=None,
+        ref_phase=None,
+        **kwargs,
+    ):
         # set up the boiler-plate attributes
         super().__init__(
-            variable_params, data, low_frequency_cutoff, psds=psds,
-            high_frequency_cutoff=high_frequency_cutoff, normalize=normalize,
-            static_params=static_params, **kwargs)
+            variable_params,
+            data,
+            low_frequency_cutoff,
+            psds=psds,
+            high_frequency_cutoff=high_frequency_cutoff,
+            normalize=normalize,
+            static_params=static_params,
+            **kwargs,
+        )
         self.det_names = list(self.data.keys())
         self.dets = {}
         # phase marginalization parameters
         self.phase_samples = int(phase_samples)
-        self.phases = numpy.linspace(0, 2*numpy.pi, self.phase_samples,
-                                     endpoint=False)
+        self.phases = numpy.linspace(
+            0, 2 * numpy.pi, self.phase_samples, endpoint=False
+        )
         if ref_phase is None:
-            raise KeyError('ref_phase is set to None. Please specify the '
-                           'name of the phase parameter to marginalize '
-                           'over')
+            raise KeyError(
+                "ref_phase is set to None. Please specify the "
+                "name of the phase parameter to marginalize "
+                "over"
+            )
         self.ref_phase = ref_phase
         if phase_names is None:
-            logging.warning('No phase_names provided. Assuming single mode '
-                            f'specified by ref_phase {ref_phase}')
+            logger.warning(
+                "No phase_names provided. Assuming single mode specified by "
+                "ref_phase %s",
+                ref_phase,
+            )
             self.phase_names = [ref_phase]
-        elif type(phase_names) == list:
+        elif type(phase_names) is list:
             self.phase_names = phase_names
-        elif type(phase_names) == str:
-            self.phase_names = phase_names.split(' ')
+        elif type(phase_names) is str:
+            self.phase_names = phase_names.split(" ")
         else:
-            raise TypeError('Unrecognized format for phase_names arg. Accepts '
-                            'string, list, or None')
+            raise TypeError(
+                "Unrecognized format for phase_names arg. Accepts string, list, or None"
+            )
         # create the waveform generator
         self.waveform_generator = create_waveform_generator(
-            self.variable_params, self.data,
+            self.variable_params,
+            self.data,
             waveform_transforms=self.waveform_transforms,
             recalibration=self.recalibration,
             generator_class=generator.FDomainDetFrameTwoPhaseGenerator,
-            **self.static_params)
+            **self.static_params,
+        )
 
     def get_waveforms(self):
-        r"""Generate the waveforms.
-        """
+        r"""Generate the waveforms."""
         if self._current_wfs is None:
             params = self.current_params
             # generate the cosine and sine terms
-            wfs = self.waveform_generator.generate(phases=self.phase_names, 
-                                                   ref_phase=self.ref_phase,
-                                                   **params)
+            wfs = self.waveform_generator.generate(
+                phases=self.phase_names, ref_phase=self.ref_phase, **params
+            )
             for det, (hc, hs) in wfs.items():
                 # make the same length as the data
                 hc.resize(len(self.data[det]))
@@ -1542,8 +1706,7 @@ class GatedGaussianMargPhase(BaseGatedGaussian):
         return self._current_wfs
 
     def get_gated_waveforms(self):
-        r"""Generate the gated waveforms.
-        """
+        r"""Generate the gated waveforms."""
         wfs = self.get_waveforms()
         out = {}
         # apply the gate
@@ -1554,16 +1717,24 @@ class GatedGaussianMargPhase(BaseGatedGaussian):
             gate_times = self.get_gate_times()
             gatestartdelay, dgatedelay = gate_times[det]
             invmat = self.invert_covariance(det)
-            hct = hct.gate(gatestartdelay + dgatedelay/2,
-                           window=dgatedelay/2, copy=False,
-                           invpsd=invpsd, method='paint',
-                           paint_method=self.paint_method,
-                           paint_invmat=invmat)
-            hst = hst.gate(gatestartdelay + dgatedelay/2,
-                           window=dgatedelay/2, copy=False,
-                           invpsd=invpsd, method='paint',
-                           paint_method=self.paint_method,
-                           paint_invmat=invmat)
+            hct = hct.gate(
+                gatestartdelay + dgatedelay / 2,
+                window=dgatedelay / 2,
+                copy=False,
+                invpsd=invpsd,
+                method="paint",
+                paint_method=self.paint_method,
+                paint_invmat=invmat,
+            )
+            hst = hst.gate(
+                gatestartdelay + dgatedelay / 2,
+                window=dgatedelay / 2,
+                copy=False,
+                invpsd=invpsd,
+                method="paint",
+                paint_method=self.paint_method,
+                paint_invmat=invmat,
+            )
             hc = hct.to_frequencyseries()
             hs = hst.to_frequencyseries()
             out[det] = (hc, hs)
@@ -1572,12 +1743,11 @@ class GatedGaussianMargPhase(BaseGatedGaussian):
     @property
     def _extra_stats(self):
         """Adds the maxL phase and corresponding likelihood."""
-        return ['maxl_phase', 'maxl_logl']
+        return ["maxl_phase", "maxl_logl"]
 
     @catch_waveform_error
     def _loglikelihood(self):
-        r"""Computes the log likelihood.
-        """
+        r"""Computes the log likelihood."""
         # get waveforms
         wfs = self.get_waveforms()
         gated_wfs = self.get_gated_waveforms()
@@ -1585,16 +1755,16 @@ class GatedGaussianMargPhase(BaseGatedGaussian):
         data = self.get_data()
         gated_data = self.get_gated_data()
         # cycle over all detectors
-        norm = 0.
-        hchc = 0.
-        hchs = 0.
-        hshc = 0.
-        hshs = 0.
-        dhc = 0.
-        dhs = 0.
-        hcd = 0.
-        hsd = 0.
-        dd = 0.
+        norm = 0.0
+        hchc = 0.0
+        hchs = 0.0
+        hshc = 0.0
+        hshs = 0.0
+        dhc = 0.0
+        dhs = 0.0
+        hcd = 0.0
+        hsd = 0.0
+        dd = 0.0
         for det in self.det_names:
             if det not in self.dets:
                 self.dets[det] = Detector(det)
@@ -1629,33 +1799,32 @@ class GatedGaussianMargPhase(BaseGatedGaussian):
         # numerical marginalization over phases
         cphi = numpy.cos(self.phases)
         sphi = numpy.sin(self.phases)
-        hh = cphi*cphi*hchc + sphi*sphi*hshs + cphi*sphi*(hchs+hshc)
-        dh = cphi*dhc + sphi*dhs
-        hd = cphi*hcd + sphi*hsd
-        loglr = -(hh-dh-hd)
+        hh = cphi * cphi * hchc + sphi * sphi * hshs + cphi * sphi * (hchs + hshc)
+        dh = cphi * dhc + sphi * dhs
+        hd = cphi * hcd + sphi * hsd
+        loglr = -(hh - dh - hd)
         lognl = -dd
         # get the maxL phase
         maxlidx = loglr.argmax()
-        setattr(self._current_stats, 'maxl_phase', self.phases[maxlidx])
-        setattr(self._current_stats, 'maxl_logl', loglr[maxlidx] + lognl + norm)
+        self._current_stats.maxl_phase = self.phases[maxlidx]
+        self._current_stats.maxl_logl = loglr[maxlidx] + lognl + norm
         # get the marginalized log likelihood ratio
-        marglogl = special.logsumexp(loglr) + lognl + norm - numpy.log(self.phase_samples)
-        return marglogl
+        return special.logsumexp(loglr) + lognl + norm - numpy.log(self.phase_samples)
 
     @property
     def multi_signal_support(self):
-        """ The list of classes that this model supports in a multi-signal
+        """
+        The list of classes that this model supports in a multi-signal
         likelihood
         """
         return [type(self)]
 
     @catch_waveform_error
     def multi_loglikelihood(self, models):
-        """ Calculate a multi-model (signal) likelihood
-        """
+        """Calculate a multi-model (signal) likelihood"""
         # Generate the waveforms for each submodel
         wfs = []
-        for m in models + [self]:
+        for m in [*models, self]:
             wf = m.get_waveforms()
             wfs.append(wf)
         # combine into a single waveform
@@ -1670,7 +1839,8 @@ class GatedGaussianMargPhase(BaseGatedGaussian):
 
 
 class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
-    r"""Gated Gaussian noise model that analytically marginalizes over the
+    r"""
+    Gated Gaussian noise model that analytically marginalizes over the
     phase of a signal.
 
     The phase to be marginalized over is specified by the user using the
@@ -1706,53 +1876,79 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
 
     The mode keys must match the corresponding output in the waveform generator.
     """
-    name = 'gated_gaussian_multimargphase'
 
-    def __init__(self, variable_params, data, low_frequency_cutoff, psds=None,
-                 high_frequency_cutoff=None, normalize=False,
-                 static_params=None,
-                 phase_samples=500000, phase_names=None,
-                 ref_phase=None, sample_snrs=False,
-                 snr_mode_map=None, fiducial_amp_value=1.,
-                 ref_mode=False, **kwargs):
+    name = "gated_gaussian_multimargphase"
+
+    def __init__(
+        self,
+        variable_params,
+        data,
+        low_frequency_cutoff,
+        psds=None,
+        high_frequency_cutoff=None,
+        normalize=False,
+        static_params=None,
+        phase_samples=500000,
+        phase_names=None,
+        ref_phase=None,
+        sample_snrs=False,
+        snr_mode_map=None,
+        fiducial_amp_value=1.0,
+        ref_mode=False,
+        **kwargs,
+    ):
         # caches of the current waveforms and gated waveforms, stacked into
         # 2D arrays; see _stacked
         self._current_wf_stacks = None
         self._current_gated_stacks = None
         # set up the boiler-plate attributes
         super().__init__(
-            variable_params, data, low_frequency_cutoff, psds=psds,
-            high_frequency_cutoff=high_frequency_cutoff, normalize=normalize,
-            static_params=static_params, **kwargs)
+            variable_params,
+            data,
+            low_frequency_cutoff,
+            psds=psds,
+            high_frequency_cutoff=high_frequency_cutoff,
+            normalize=normalize,
+            static_params=static_params,
+            **kwargs,
+        )
         self.det_names = list(self.data.keys())
         self.dets = {}
 
         # phase marginalization parameters
         self.phase_samples = int(phase_samples)
-        self.phases = numpy.linspace(0, 2*numpy.pi, self.phase_samples,
-                                     endpoint=False)
+        self.phases = numpy.linspace(
+            0, 2 * numpy.pi, self.phase_samples, endpoint=False
+        )
         # the phase dependence of the log likelihood ratio; this is a
         # 5 x phase_samples array of cos, sin, cos^2, sin^2, cos*sin
         cphi = numpy.cos(self.phases)
         sphi = numpy.sin(self.phases)
-        self._phase_terms = numpy.array([cphi, sphi, cphi*cphi, sphi*sphi,
-                                         cphi*sphi])
+        self._phase_terms = numpy.array(
+            [cphi, sphi, cphi * cphi, sphi * sphi, cphi * sphi]
+        )
         if ref_phase is None:
-            raise KeyError('ref_phase is set to None. Please specify the '
-                           'name of the phase parameter to marginalize '
-                           'over')
+            raise KeyError(
+                "ref_phase is set to None. Please specify the "
+                "name of the phase parameter to marginalize "
+                "over"
+            )
         self.ref_phase = ref_phase
         if phase_names is None:
-            logging.warning('No phase_names provided. Assuming single mode '
-                            f'specified by ref_phase {ref_phase}')
+            logger.warning(
+                "No phase_names provided. Assuming single mode specified by "
+                "ref_phase %s",
+                ref_phase,
+            )
             self.phase_names = [ref_phase]
         elif isinstance(phase_names, list):
             self.phase_names = phase_names
         elif isinstance(phase_names, str):
-            self.phase_names = phase_names.split(' ')
+            self.phase_names = phase_names.split(" ")
         else:
-            raise TypeError('Unrecognized format for phase_names arg. Accepts '
-                            'string, list, or None')
+            raise TypeError(
+                "Unrecognized format for phase_names arg. Accepts string, list, or None"
+            )
         self.fiducial_amp_value = float(fiducial_amp_value)
 
         # if sampling in snr, set names of snrs, amps, and modes
@@ -1762,7 +1958,7 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
         self.mode_names = []
         if self.sample_snrs:
             if snr_mode_map is None:
-                raise ValueError('Must provide SNR/amp map if sampling in SNR')
+                raise ValueError("Must provide SNR/amp map if sampling in SNR")
             for mode, (snr, amp) in snr_mode_map.items():
                 self.mode_names.append(mode)
                 self.snr_names[mode] = snr
@@ -1771,24 +1967,27 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
         # specify whether one of the modes is a reference to all other modes;
         # it is assumed that only one mode is given to be the reference
         self.ref_mode = ref_mode
-        if self.ref_mode:
-            if len(self.amp_names) > 1:
-                raise ValueError('More than one mode is specified for SNR '
-                                 'sampling. This model only supports one mode '
-                                 'sampled in SNR if ref_amp is turned on.')
+        if self.ref_mode and len(self.amp_names) > 1:
+            raise ValueError(
+                "More than one mode is specified for SNR "
+                "sampling. This model only supports one mode "
+                "sampled in SNR if ref_amp is turned on."
+            )
 
         # create the waveform generator
         self.waveform_generator = create_waveform_generator(
-            self.variable_params, self.data,
+            self.variable_params,
+            self.data,
             waveform_transforms=self.waveform_transforms,
             recalibration=self.recalibration,
             generator_class=generator.FDomainDetFrameTwoPhaseModesGenerator,
-            **self.static_params)
+            **self.static_params,
+        )
 
     @classmethod
-    def from_config(cls, cp, data_section='data', data=None, psds=None,
-                    **kwargs):
-        """Adds additional keyword arguments based on config file.
+    def from_config(cls, cp, data_section="data", data=None, psds=None, **kwargs):
+        """
+        Adds additional keyword arguments based on config file.
 
         Additional keyword arguments are:
 
@@ -1803,22 +2002,22 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
           Syntax: ``MODE:SNR_NAME:AMP_NAME [MODE:SNR_NAME:AMP_NAME ...]``.
           Example: ``220:snr220:amp220 1:snr1:amp_1``
         """
-        if cp.has_option('model', 'sample_snrs') or \
-            cp.has_option('model', 'sample-snrs'):
-            kwargs['sample_snrs'] = True
-        if cp.has_option('model', 'ref_mode') or \
-            cp.has_option('model', 'ref-mode'):
-            kwargs['ref_mode'] = True
-        if cp.has_option('model', 'snr-mode-map'):
+        if cp.has_option("model", "sample_snrs") or cp.has_option(
+            "model", "sample-snrs"
+        ):
+            kwargs["sample_snrs"] = True
+        if cp.has_option("model", "ref_mode") or cp.has_option("model", "ref-mode"):
+            kwargs["ref_mode"] = True
+        if cp.has_option("model", "snr-mode-map"):
             snr_mode_map = {}
-            parsed_map = cp.get('model', 'snr-mode-map')
+            parsed_map = cp.get("model", "snr-mode-map")
             for entry in shlex.split(parsed_map):
-                mode, snr, amp = entry.split(':')
+                mode, snr, amp = entry.split(":")
                 snr_mode_map[mode] = (snr, amp)
-            kwargs['snr_mode_map'] = snr_mode_map
-        return super().from_config(cp, data_section=data_section,
-                                   data=data, psds=psds,
-                                   **kwargs)
+            kwargs["snr_mode_map"] = snr_mode_map
+        return super().from_config(
+            cp, data_section=data_section, data=data, psds=psds, **kwargs
+        )
 
     def get_waveforms(self):
         r"""Generate the waveforms.
@@ -1836,9 +2035,9 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
             for amp in self.amp_names.values():
                 params[amp] = self.fiducial_amp_value
             # generate the cosine and sine terms
-            wfs = self.waveform_generator.generate(phases=self.phase_names,
-                                                   ref_phase=self.ref_phase,
-                                                   **params)
+            wfs = self.waveform_generator.generate(
+                phases=self.phase_names, ref_phase=self.ref_phase, **params
+            )
             out = {}
             stacks = {}
             for det, modes in wfs.items():
@@ -1848,27 +2047,34 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
                 names = list(modes.keys())
                 x0 = modes[names[0]][0]
                 nfreq = len(self.data[det])
-                stack = numpy.zeros((2*len(names), nfreq), dtype=x0.dtype)
+                stack = numpy.zeros((2 * len(names), nfreq), dtype=x0.dtype)
                 for ii, mode in enumerate(names):
                     for jj, x in enumerate(modes[mode]):
                         # this is the same as resizing to the length of the
                         # data
                         n = min(len(x), nfreq)
-                        stack[2*ii+jj, :n] = x.numpy()[:n]
+                        stack[2 * ii + jj, :n] = x.numpy()[:n]
                 if self.highpass_waveforms:
                     tlen = 2 * (nfreq - 1)
                     stack *= highpass_response(
-                        tlen, 1. / (tlen * float(x0.delta_f)),
-                        self.highpass_waveforms)
+                        tlen, 1.0 / (tlen * float(x0.delta_f)), self.highpass_waveforms
+                    )
                     # same as highpass_fd
                     stack[:, 0] = stack[:, 0].real
                     stack[:, -1] = stack[:, -1].real
                 stacks[det] = stack
-                out[det] = {mode: tuple(
-                    FrequencySeries(stack[2*ii+jj], delta_f=x0.delta_f,
-                                    epoch=x0.epoch, copy=False)
-                    for jj in range(2))
-                    for ii, mode in enumerate(names)}
+                out[det] = {
+                    mode: tuple(
+                        FrequencySeries(
+                            stack[2 * ii + jj],
+                            delta_f=x0.delta_f,
+                            epoch=x0.epoch,
+                            copy=False,
+                        )
+                        for jj in range(2)
+                    )
+                    for ii, mode in enumerate(names)
+                }
             self._current_wf_stacks = (out, stacks)
             self._current_wfs = out
         return self._current_wfs
@@ -1898,26 +2104,38 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
             cache = self._gated_data.setdefault(det, {})
             gate_data = gate not in cache
             if gate_data:
-                fdata = numpy.concatenate(
-                    [fdata, self.data[det].numpy()[None, :]])
+                fdata = numpy.concatenate([fdata, self.data[det].numpy()[None, :]])
             x0 = modes[names[0]][0]
             gated = batch_gate_and_paint_fd_array(
-                fdata, float(x0.delta_f), float(x0.start_time),
-                gatestartdelay + dgatedelay/2, dgatedelay/2,
-                self._invpsds[det], paint_method=self.paint_method,
-                invmat=self.invert_covariance(det))
+                fdata,
+                float(x0.delta_f),
+                float(x0.start_time),
+                gatestartdelay + dgatedelay / 2,
+                dgatedelay / 2,
+                self._invpsds[det],
+                paint_method=self.paint_method,
+                invmat=self.invert_covariance(det),
+            )
             if gate_data:
                 d = self.data[det]
                 cache.clear()
-                cache[gate] = FrequencySeries(gated[-1], delta_f=d.delta_f,
-                                              epoch=d.epoch, copy=False)
+                cache[gate] = FrequencySeries(
+                    gated[-1], delta_f=d.delta_f, epoch=d.epoch, copy=False
+                )
                 gated = gated[:-1]
             gated_stacks[det] = gated
-            out[det] = {mode: tuple(
-                FrequencySeries(gated[2*ii+jj], delta_f=x0.delta_f,
-                                epoch=x0.epoch, copy=False)
-                for jj in range(2))
-                for ii, mode in enumerate(names)}
+            out[det] = {
+                mode: tuple(
+                    FrequencySeries(
+                        gated[2 * ii + jj],
+                        delta_f=x0.delta_f,
+                        epoch=x0.epoch,
+                        copy=False,
+                    )
+                    for jj in range(2)
+                )
+                for ii, mode in enumerate(names)
+            }
         self._current_gated_stacks = (out, gated_stacks)
         return out
 
@@ -1934,15 +2152,17 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
         for cached in (self._current_wf_stacks, self._current_gated_stacks):
             if cached is not None and cached[0] is wfs:
                 return cached[1]
-        return {det: numpy.array([x.numpy() for terms in modes.values()
-                                  for x in terms])
-                for det, modes in wfs.items()}
+        return {
+            det: numpy.array([x.numpy() for terms in modes.values() for x in terms])
+            for det, modes in wfs.items()
+        }
 
     @property
     def _extra_stats(self):
         """Adds the maxL phase and corresponding likelihood."""
-        return ['maxl_phase', 'maxl_logl'] + \
-            [f'scale_factor_{mode}' for mode in self.mode_names]
+        return ["maxl_phase", "maxl_logl"] + [
+            f"scale_factor_{mode}" for mode in self.mode_names
+        ]
 
     def _det_inner_products(self, det, wfs, gated_wfs, gated_data):
         r"""Computes the inner products in the given detector.
@@ -2007,10 +2227,10 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
             if mode in self.snr_names:
                 snr = self.current_params.get(self.snr_names[mode])
             if snr is None:
-                scales[mode] = 1.
+                scales[mode] = 1.0
                 continue
             # the fiducial network SNR^2 of the mode is <h_c, h_c>
-            scales[mode] = snr / uv[2*ii, 2*ii]**0.5
+            scales[mode] = snr / uv[2 * ii, 2 * ii] ** 0.5
         # scale all other modes by the reference mode's scale factor if spec'd
         if self.ref_mode:
             rf = self.mode_names[0]
@@ -2037,12 +2257,11 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
         modes = list(wfs[self.det_names[0]].keys())
         # the inner products between all of the terms, summed over
         # detectors
-        uv = 0.
-        ud = 0.
-        lognl = 0.
+        uv = 0.0
+        ud = 0.0
+        lognl = 0.0
         for det in self.det_names:
-            duv, dud, dd = self._det_inner_products(det, wfs, gated_wfs,
-                                                    gated_data)
+            duv, dud, dd = self._det_inner_products(det, wfs, gated_wfs, gated_data)
             uv = uv + duv
             ud = ud + dud
             # get the normalization in this detector
@@ -2050,7 +2269,7 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
                 start_index, end_index = self.gate_indices(det)
             else:
                 start_index = end_index = None
-            lognl += self.det_lognorm(det, start_index, end_index) - 0.5*dd
+            lognl += self.det_lognorm(det, start_index, end_index) - 0.5 * dd
         # get the scale factor of each mode
         scales = self._scale_factors(modes, uv)
         if numpy.isnan(list(scales.values())).any():
@@ -2058,8 +2277,7 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
             # reject this waveform
             raise FailedWaveformError
         for mode in modes:
-            setattr(self._current_stats, f'scale_factor_{mode}',
-                    scales[mode])
+            setattr(self._current_stats, f"scale_factor_{mode}", scales[mode])
         # scale the terms; the cosine (sine) terms are the even (odd) ones
         weights = numpy.repeat([scales[mode] for mode in modes], 2)
         uv = uv * numpy.outer(weights, weights)
@@ -2068,12 +2286,15 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
         sidx = slice(1, None, 2)
         # the coefficients of (cos, sin, cos^2, sin^2, cos*sin), from
         # <h, d>/2 + <d, h>/2 - <h, h>/2
-        coeffs = numpy.array([
-            0.5 * ud[cidx].sum(),
-            0.5 * ud[sidx].sum(),
-            -0.5 * uv[cidx, cidx].sum(),
-            -0.5 * uv[sidx, sidx].sum(),
-            -0.5 * (uv[cidx, sidx].sum() + uv[sidx, cidx].sum())])
+        coeffs = numpy.array(
+            [
+                0.5 * ud[cidx].sum(),
+                0.5 * ud[sidx].sum(),
+                -0.5 * uv[cidx, cidx].sum(),
+                -0.5 * uv[sidx, sidx].sum(),
+                -0.5 * (uv[cidx, sidx].sum() + uv[sidx, cidx].sum()),
+            ]
+        )
         # numerical marginalization over phases
         loglr = coeffs @ self._phase_terms
         # get the maxL phase
@@ -2086,36 +2307,38 @@ class GatedGaussianMultimodeMargPhase(BaseGatedGaussian):
         # max
         loglr -= maxloglr
         numpy.exp(loglr, out=loglr)
-        marglogl = maxloglr + numpy.log(loglr.sum()) + lognl \
-            - numpy.log(self.phase_samples)
+        marglogl = (
+            maxloglr + numpy.log(loglr.sum()) + lognl - numpy.log(self.phase_samples)
+        )
         return float(marglogl)
 
     def _nowaveform_handler(self):
         """Sets the extra stats to nan if no waveform was generated."""
-        for stat in ['maxl_phase', 'maxl_polarization']:
+        for stat in ["maxl_phase", "maxl_polarization"]:
             setattr(self._current_stats, stat, numpy.nan)
         for mode in self.mode_names:
-            setattr(self._current_stats, f'scale_factor_{mode}', numpy.nan)
+            setattr(self._current_stats, f"scale_factor_{mode}", numpy.nan)
         self._current_stats.maxl_logl = -numpy.inf
         return -numpy.inf
 
     @property
     def multi_signal_support(self):
-        """ The list of classes that this model supports in a multi-signal
+        """
+        The list of classes that this model supports in a multi-signal
         likelihood
         """
         return [type(self)]
 
     @catch_waveform_error
     def multi_loglikelihood(self, models):
-        """ Calculate a multi-model (signal) likelihood
-        """
+        """Calculate a multi-model (signal) likelihood"""
         # Generate the waveforms for each submodel
-        if any(m.sample_snrs for m in models + [self]):
-            raise NotImplementedError("multi-signal likelihoods are not "
-                                      "supported when sampling SNRs")
+        if any(m.sample_snrs for m in [*models, self]):
+            raise NotImplementedError(
+                "multi-signal likelihoods are not supported when sampling SNRs"
+            )
         wfs = []
-        for m in models + [self]:
+        for m in [*models, self]:
             wf = m.get_waveforms()
             wfs.append(wf)
         # combine into a single waveform
@@ -2211,74 +2434,105 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
     This model requires a waveform approximant that returns the individual
     modes (e.g., ``TdModesfromFinalMassSpin``).
     """
-    name = 'gated_gaussian_multimargphasepol'
 
-    def __init__(self, variable_params, data, low_frequency_cutoff, psds=None,
-                 high_frequency_cutoff=None, normalize=False,
-                 static_params=None,
-                 phase_samples=512, polarization_samples=512,
-                 polarization_bounds=None,
-                 phase_names=None, ref_phase=None, sample_snrs=False,
-                 snr_mode_map=None, fiducial_amp_value=1., ref_mode=False,
-                 **kwargs):
+    name = "gated_gaussian_multimargphasepol"
+
+    def __init__(
+        self,
+        variable_params,
+        data,
+        low_frequency_cutoff,
+        psds=None,
+        high_frequency_cutoff=None,
+        normalize=False,
+        static_params=None,
+        phase_samples=512,
+        polarization_samples=512,
+        polarization_bounds=None,
+        phase_names=None,
+        ref_phase=None,
+        sample_snrs=False,
+        snr_mode_map=None,
+        fiducial_amp_value=1.0,
+        ref_mode=False,
+        **kwargs,
+    ):
         # caches of the current waveforms and gated waveforms, stacked into
         # 2D arrays; see _stacked
         self._current_wf_stacks = None
         self._current_gated_stacks = None
         # set up the boiler-plate attributes
         super().__init__(
-            variable_params, data, low_frequency_cutoff, psds=psds,
-            high_frequency_cutoff=high_frequency_cutoff, normalize=normalize,
-            static_params=static_params, **kwargs)
+            variable_params,
+            data,
+            low_frequency_cutoff,
+            psds=psds,
+            high_frequency_cutoff=high_frequency_cutoff,
+            normalize=normalize,
+            static_params=static_params,
+            **kwargs,
+        )
         self.det_names = list(self.data.keys())
         self.dets = {}
         # phase marginalization parameters
         if ref_phase is None:
-            raise KeyError('ref_phase is set to None. Please specify the '
-                           'name of the phase parameter to marginalize '
-                           'over')
+            raise KeyError(
+                "ref_phase is set to None. Please specify the "
+                "name of the phase parameter to marginalize "
+                "over"
+            )
         if ref_phase in self.variable_params:
-            raise ValueError(f'ref_phase {ref_phase} is marginalized over; '
-                             'it should not be a variable parameter')
+            raise ValueError(
+                f"ref_phase {ref_phase} is marginalized over; "
+                "it should not be a variable parameter"
+            )
         self.ref_phase = ref_phase
         if phase_names is None:
-            logging.warning('No phase_names provided. Assuming single mode '
-                            f'specified by ref_phase {ref_phase}')
+            logger.warning(
+                "No phase_names provided. Assuming single mode "
+                f"specified by ref_phase {ref_phase}"
+            )
             self.phase_names = [ref_phase]
         elif isinstance(phase_names, list):
             self.phase_names = phase_names
         elif isinstance(phase_names, str):
-            self.phase_names = phase_names.split(' ')
+            self.phase_names = phase_names.split(" ")
         else:
-            raise TypeError('Unrecognized format for phase_names arg. Accepts '
-                            'string, list, or None')
+            raise TypeError(
+                "Unrecognized format for phase_names arg. Accepts string, list, or None"
+            )
         if self.ref_phase not in self.phase_names:
             self.phase_names.append(self.ref_phase)
         self.phase_samples = int(phase_samples)
-        self.phases = numpy.linspace(0, 2*numpy.pi, self.phase_samples,
-                                     endpoint=False)
+        self.phases = numpy.linspace(
+            0, 2 * numpy.pi, self.phase_samples, endpoint=False
+        )
         # polarization marginalization parameters
         self.polarization_samples = int(polarization_samples)
         if polarization_bounds is None:
-            polarization_bounds = (0., 2*numpy.pi)
+            polarization_bounds = (0.0, 2 * numpy.pi)
         elif isinstance(polarization_bounds, str):
             polarization_bounds = polarization_bounds.split()
         if len(polarization_bounds) != 2:
-            raise ValueError('polarization_bounds must have two values; got '
-                             f'{polarization_bounds}')
+            raise ValueError(
+                f"polarization_bounds must have two values; got {polarization_bounds}"
+            )
         polmin, polmax = [_parse_angle(x) for x in polarization_bounds]
         if not polmax > polmin:
-            raise ValueError('the upper polarization bound must be larger '
-                             'than the lower')
+            raise ValueError(
+                "the upper polarization bound must be larger than the lower"
+            )
         self.polarization_bounds = (polmin, polmax)
-        self.pol = numpy.linspace(polmin, polmax, self.polarization_samples,
-                                  endpoint=False)
+        self.pol = numpy.linspace(
+            polmin, polmax, self.polarization_samples, endpoint=False
+        )
         # the phase dependence of the log likelihood ratio; this is a
         # 5 x phase_samples array of cos, sin, cos^2, sin^2, cos*sin
         cphi = numpy.cos(self.phases)
         sphi = numpy.sin(self.phases)
-        self._phase_terms = numpy.array([cphi, sphi, cphi*cphi, sphi*sphi,
-                                         cphi*sphi])
+        self._phase_terms = numpy.array(
+            [cphi, sphi, cphi * cphi, sphi * sphi, cphi * sphi]
+        )
         # if sampling in snr, set names of snrs, amps, and modes
         self.sample_snrs = sample_snrs
         self.fiducial_amp_value = float(fiducial_amp_value)
@@ -2287,7 +2541,7 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
         self.mode_names = []
         if self.sample_snrs:
             if snr_mode_map is None:
-                raise ValueError('Must provide SNR/amp map if sampling in SNR')
+                raise ValueError("Must provide SNR/amp map if sampling in SNR")
             for mode, (snr, amp) in snr_mode_map.items():
                 self.mode_names.append(mode)
                 self.snr_names[mode] = snr
@@ -2296,21 +2550,24 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
         # it is assumed that only one mode is given to be the reference
         self.ref_mode = ref_mode
         if self.ref_mode and len(self.amp_names) > 1:
-            raise ValueError('More than one mode is specified for SNR '
-                             'sampling. This model only supports one mode '
-                             'sampled in SNR if ref_mode is turned on.')
+            raise ValueError(
+                "More than one mode is specified for SNR "
+                "sampling. This model only supports one mode "
+                "sampled in SNR if ref_mode is turned on."
+            )
         # create the waveform generator
         gen_class = generator.FDomainDetFrameTwoPolTwoPhaseModesGenerator
         self.waveform_generator = create_waveform_generator(
-            self.variable_params, self.data,
+            self.variable_params,
+            self.data,
             waveform_transforms=self.waveform_transforms,
             recalibration=self.recalibration,
             generator_class=gen_class,
-            **self.static_params)
+            **self.static_params,
+        )
 
     @classmethod
-    def from_config(cls, cp, data_section='data', data=None, psds=None,
-                    **kwargs):
+    def from_config(cls, cp, data_section="data", data=None, psds=None, **kwargs):
         """Adds additional keyword arguments based on config file.
 
         Additional keyword arguments are:
@@ -2326,20 +2583,21 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
           Syntax: ``MODE:SNR_NAME:AMP_NAME [MODE:SNR_NAME:AMP_NAME ...]``.
           Example: ``220:snr220:amp220 1:snr1:amp_1``
         """
-        if cp.has_option('model', 'sample_snrs') or \
-                cp.has_option('model', 'sample-snrs'):
-            kwargs['sample_snrs'] = True
-        if cp.has_option('model', 'ref_mode') or \
-                cp.has_option('model', 'ref-mode'):
-            kwargs['ref_mode'] = True
-        if cp.has_option('model', 'snr-mode-map'):
+        if cp.has_option("model", "sample_snrs") or cp.has_option(
+            "model", "sample-snrs"
+        ):
+            kwargs["sample_snrs"] = True
+        if cp.has_option("model", "ref_mode") or cp.has_option("model", "ref-mode"):
+            kwargs["ref_mode"] = True
+        if cp.has_option("model", "snr-mode-map"):
             snr_mode_map = {}
-            for entry in shlex.split(cp.get('model', 'snr-mode-map')):
-                mode, snr, amp = entry.split(':')
+            for entry in shlex.split(cp.get("model", "snr-mode-map")):
+                mode, snr, amp = entry.split(":")
                 snr_mode_map[mode] = (snr, amp)
-            kwargs['snr_mode_map'] = snr_mode_map
-        return super().from_config(cp, data_section=data_section,
-                                   data=data, psds=psds, **kwargs)
+            kwargs["snr_mode_map"] = snr_mode_map
+        return super().from_config(
+            cp, data_section=data_section, data=data, psds=psds, **kwargs
+        )
 
     def get_waveforms(self):
         r"""Generate the waveforms.
@@ -2360,13 +2618,13 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
         if self._current_wfs is None:
             params = self.current_params.copy()
             # the reference phase is marginalized over
-            params[self.ref_phase] = 0.
+            params[self.ref_phase] = 0.0
             # set specified amplitudes to the fiducial value
             for amp in self.amp_names.values():
                 params[amp] = self.fiducial_amp_value
-            wfs = self.waveform_generator.generate(phases=self.phase_names,
-                                                   ref_phase=self.ref_phase,
-                                                   **params)
+            wfs = self.waveform_generator.generate(
+                phases=self.phase_names, ref_phase=self.ref_phase, **params
+            )
             out = {}
             stacks = {}
             for det, modes in wfs.items():
@@ -2376,33 +2634,40 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
                 names = list(modes.keys())
                 x0 = modes[names[0]][0]
                 nfreq = len(self.data[det])
-                stack = numpy.zeros((4*len(names), nfreq), dtype=x0.dtype)
+                stack = numpy.zeros((4 * len(names), nfreq), dtype=x0.dtype)
                 for ii, mode in enumerate(names):
                     for jj, x in enumerate(modes[mode]):
                         # this is the same as resizing to the length of the
                         # data
                         n = min(len(x), nfreq)
-                        stack[4*ii+jj, :n] = x.numpy()[:n]
+                        stack[4 * ii + jj, :n] = x.numpy()[:n]
                 if not self.sample_snrs:
                     # all modes have the same scale, so sum them now to
                     # reduce the number of series that need to be highpassed
                     # and gated
                     stack = stack.reshape(len(names), 4, nfreq).sum(axis=0)
-                    names = ['summed']
+                    names = ["summed"]
                 if self.highpass_waveforms:
                     tlen = 2 * (nfreq - 1)
                     stack *= highpass_response(
-                        tlen, 1. / (tlen * float(x0.delta_f)),
-                        self.highpass_waveforms)
+                        tlen, 1.0 / (tlen * float(x0.delta_f)), self.highpass_waveforms
+                    )
                     # same as highpass_fd
                     stack[:, 0] = stack[:, 0].real
                     stack[:, -1] = stack[:, -1].real
                 stacks[det] = stack
-                out[det] = {mode: tuple(
-                    FrequencySeries(stack[4*ii+jj], delta_f=x0.delta_f,
-                                    epoch=x0.epoch, copy=False)
-                    for jj in range(4))
-                    for ii, mode in enumerate(names)}
+                out[det] = {
+                    mode: tuple(
+                        FrequencySeries(
+                            stack[4 * ii + jj],
+                            delta_f=x0.delta_f,
+                            epoch=x0.epoch,
+                            copy=False,
+                        )
+                        for jj in range(4)
+                    )
+                    for ii, mode in enumerate(names)
+                }
             self._current_wf_stacks = (out, stacks)
             self._current_wfs = out
         return self._current_wfs
@@ -2433,26 +2698,38 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
             cache = self._gated_data.setdefault(det, {})
             gate_data = gate not in cache
             if gate_data:
-                fdata = numpy.concatenate(
-                    [fdata, self.data[det].numpy()[None, :]])
+                fdata = numpy.concatenate([fdata, self.data[det].numpy()[None, :]])
             x0 = modes[names[0]][0]
             gated = batch_gate_and_paint_fd_array(
-                fdata, float(x0.delta_f), float(x0.start_time),
-                gatestartdelay + dgatedelay/2, dgatedelay/2,
-                self._invpsds[det], paint_method=self.paint_method,
-                invmat=self.invert_covariance(det))
+                fdata,
+                float(x0.delta_f),
+                float(x0.start_time),
+                gatestartdelay + dgatedelay / 2,
+                dgatedelay / 2,
+                self._invpsds[det],
+                paint_method=self.paint_method,
+                invmat=self.invert_covariance(det),
+            )
             if gate_data:
                 d = self.data[det]
                 cache.clear()
-                cache[gate] = FrequencySeries(gated[-1], delta_f=d.delta_f,
-                                              epoch=d.epoch, copy=False)
+                cache[gate] = FrequencySeries(
+                    gated[-1], delta_f=d.delta_f, epoch=d.epoch, copy=False
+                )
                 gated = gated[:-1]
             gated_stacks[det] = gated
-            out[det] = {mode: tuple(
-                FrequencySeries(gated[4*ii+jj], delta_f=x0.delta_f,
-                                epoch=x0.epoch, copy=False)
-                for jj in range(4))
-                for ii, mode in enumerate(names)}
+            out[det] = {
+                mode: tuple(
+                    FrequencySeries(
+                        gated[4 * ii + jj],
+                        delta_f=x0.delta_f,
+                        epoch=x0.epoch,
+                        copy=False,
+                    )
+                    for jj in range(4)
+                )
+                for ii, mode in enumerate(names)
+            }
         self._current_gated_stacks = (out, gated_stacks)
         return out
 
@@ -2469,9 +2746,10 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
         for cached in (self._current_wf_stacks, self._current_gated_stacks):
             if cached is not None and cached[0] is wfs:
                 return cached[1]
-        return {det: numpy.array([x.numpy() for terms in modes.values()
-                                  for x in terms])
-                for det, modes in wfs.items()}
+        return {
+            det: numpy.array([x.numpy() for terms in modes.values() for x in terms])
+            for det, modes in wfs.items()
+        }
 
     def get_gate_times_hmeco(self):
         """Gets the time to apply a gate based on the current sky position.
@@ -2488,27 +2766,27 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
         wfs = self.get_waveforms()
         # get waveform parameters
         params = self.current_params
-        spin1 = params['spin1z']
-        spin2 = params['spin2z']
-        dgate = params['gate_window']
-        meco_f = hybrid_meco_frequency(params['mass1'], params['mass2'], spin1,
-                                       spin2)
+        spin1 = params["spin1z"]
+        spin2 = params["spin2z"]
+        dgate = params["gate_window"]
+        meco_f = hybrid_meco_frequency(params["mass1"], params["mass2"], spin1, spin2)
         # figure out the gate times
         gatetimes = {}
         for det, modes in wfs.items():
             hp = sum(terms[0] for terms in modes.values())
             ht = hp.to_timeseries()
-            f_low = int((self._f_lower[det]+1)/hp.delta_f)
+            f_low = int((self._f_lower[det] + 1) / hp.delta_f)
             sample_freqs = hp.sample_frequencies[f_low:].numpy()
             f_idx = numpy.where(sample_freqs <= meco_f)[0][-1]
             # find time corresponding to meco frequency
             t_from_freq = time_from_frequencyseries(
-                hp[f_low:], sample_frequencies=sample_freqs)
+                hp[f_low:], sample_frequencies=sample_freqs
+            )
             if t_from_freq[f_idx] > 0:
                 gatestartdelay = t_from_freq[f_idx] + float(t_from_freq.epoch)
             else:
                 gatestartdelay = t_from_freq[f_idx] + ht.sample_times[-1]
-            gatestartdelay = min(gatestartdelay, params['t_gate_start'])
+            gatestartdelay = min(gatestartdelay, params["t_gate_start"])
             gatetimes[det] = (gatestartdelay, dgate)
         return gatetimes
 
@@ -2517,16 +2795,17 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
         """Adds the maxL phase, polarization, and corresponding likelihood,
         and the scale factor of each mode whose SNR is sampled (at the maxL
         polarization)."""
-        return ['maxl_phase', 'maxl_polarization', 'maxl_logl'] + \
-            [f'scale_factor_{mode}' for mode in self.mode_names]
+        return ["maxl_phase", "maxl_polarization", "maxl_logl"] + [
+            f"scale_factor_{mode}" for mode in self.mode_names
+        ]
 
     def _nowaveform_handler(self):
         """Sets the extra stats to nan if no waveform was generated."""
-        for stat in ['maxl_phase', 'maxl_polarization']:
+        for stat in ["maxl_phase", "maxl_polarization"]:
             setattr(self._current_stats, stat, numpy.nan)
         for mode in self.mode_names:
-            setattr(self._current_stats, f'scale_factor_{mode}', numpy.nan)
-        setattr(self._current_stats, 'maxl_logl', -numpy.inf)
+            setattr(self._current_stats, f"scale_factor_{mode}", numpy.nan)
+        self._current_stats.maxl_logl = -numpy.inf
         return -numpy.inf
 
     def _det_inner_products(self, det, modes, wfs, gated_wfs, gated_data):
@@ -2581,8 +2860,7 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
         """
         scales = {}
         if not self.sample_snrs:
-            return {mode: numpy.ones(self.polarization_samples)
-                    for mode in modes}
+            return {mode: numpy.ones(self.polarization_samples) for mode in modes}
         # the fiducial SNR^2 of each mode from the cosine term; this is
         # <h_c, h_c> with h_c = fp*P_c + fc*X_c, summed over detectors
         for ii, mode in enumerate(modes):
@@ -2592,13 +2870,16 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
             if snr is None:
                 scales[mode] = numpy.ones(self.polarization_samples)
                 continue
-            pc, xc = 4*ii, 4*ii + 2
-            fid_snrsq = 0.
+            pc, xc = 4 * ii, 4 * ii + 2
+            fid_snrsq = 0.0
             for det in self.det_names:
                 fp, fc = fpfc[det]
                 uv = uvs[det]
-                fid_snrsq += fp*fp*uv[pc, pc] + fc*fc*uv[xc, xc] \
-                    + fp*fc*(uv[pc, xc] + uv[xc, pc])
+                fid_snrsq += (
+                    fp * fp * uv[pc, pc]
+                    + fc * fc * uv[xc, xc]
+                    + fp * fc * (uv[pc, xc] + uv[xc, pc])
+                )
             scales[mode] = snr / fid_snrsq**0.5
         # scale all other modes by the reference mode's scale factor if spec'd
         if self.ref_mode:
@@ -2623,16 +2904,16 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
         gated_wfs = self.get_gated_waveforms()
         # get data
         gated_data = self.get_gated_data()
-        refframe = self.current_params.get('tc_ref_frame', 'geocentric')
-        ref_tc = self.current_params['tc']
-        ra = self.current_params['ra']
-        dec = self.current_params['dec']
+        refframe = self.current_params.get("tc_ref_frame", "geocentric")
+        ref_tc = self.current_params["tc"]
+        ra = self.current_params["ra"]
+        dec = self.current_params["dec"]
         modes = list(wfs[self.det_names[0]].keys())
         # compute the antenna patterns and inner products in each detector
         fpfc = {}
         uvs = {}
         uds = {}
-        lognl = 0.
+        lognl = 0.0
         for det in self.det_names:
             if det not in self.dets:
                 self.dets[det] = Detector(det)
@@ -2641,11 +2922,12 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
             # evaluate antenna pattern
             fpfc[det] = self.dets[det].antenna_pattern(ra, dec, self.pol, tc)
             uvs[det], uds[det], dd = self._det_inner_products(
-                det, modes, wfs, gated_wfs, gated_data)
+                det, modes, wfs, gated_wfs, gated_data
+            )
             # get the normalization in this detector
             start_index, end_index = self.gate_indices(det)
             norm = self.det_lognorm(det, start_index, end_index)
-            lognl += norm - 0.5*dd
+            lognl += norm - 0.5 * dd
         # get the scale factor of each mode at each polarization
         scales = self._scale_factors(modes, fpfc, uvs)
         if any(numpy.isnan(s).any() for s in scales.values()):
@@ -2653,8 +2935,7 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
             # reject this waveform
             raise FailedWaveformError
         # indices of the cosine (P_c, X_c) and sine (P_s, X_s) terms
-        cidx = numpy.array([4*ii + jj for ii in range(len(modes))
-                            for jj in (0, 2)])
+        cidx = numpy.array([4 * ii + jj for ii in range(len(modes)) for jj in (0, 2)])
         sidx = cidx + 1
         # the coefficients of (cos, sin, cos^2, sin^2, cos*sin) at each
         # polarization, summed over detectors
@@ -2667,8 +2948,8 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
             # scale factor times fp (for plus terms) or fc (for cross terms);
             # this is a polarization_samples x 4M array
             weights = numpy.stack(
-                [scales[mode] * f for mode in modes
-                 for f in (fp, fp, fc, fc)], axis=1)
+                [scales[mode] * f for mode in modes for f in (fp, fp, fc, fc)], axis=1
+            )
             wc = weights[:, cidx]
             ws = weights[:, sidx]
             # <h, d>/2 + <d, h>/2
@@ -2676,60 +2957,63 @@ class GatedGaussianMultimodeMargPhasePol(BaseGatedGaussian):
             coeffs[:, 1] += 0.5 * ws @ ud[sidx]
             # -<h, h>/2
             coeffs[:, 2] -= 0.5 * numpy.einsum(
-                'pk,kl,pl->p', wc, uv[numpy.ix_(cidx, cidx)], wc)
+                "pk,kl,pl->p", wc, uv[numpy.ix_(cidx, cidx)], wc
+            )
             coeffs[:, 3] -= 0.5 * numpy.einsum(
-                'pk,kl,pl->p', ws, uv[numpy.ix_(sidx, sidx)], ws)
+                "pk,kl,pl->p", ws, uv[numpy.ix_(sidx, sidx)], ws
+            )
             coeffs[:, 4] -= 0.5 * numpy.einsum(
-                'pk,kl,pl->p', wc,
-                uv[numpy.ix_(cidx, sidx)] + uv[numpy.ix_(sidx, cidx)].T, ws)
+                "pk,kl,pl->p",
+                wc,
+                uv[numpy.ix_(cidx, sidx)] + uv[numpy.ix_(sidx, cidx)].T,
+                ws,
+            )
         # the log likelihood ratio over the polarization x phase grid
         loglr = coeffs @ self._phase_terms
         # store the maxl phase and polarization
         maxidx = loglr.argmax()
         maxloglr = loglr.flat[maxidx]
         polidx, phaseidx = numpy.unravel_index(maxidx, loglr.shape)
-        setattr(self._current_stats, 'maxl_phase', self.phases[phaseidx])
-        setattr(self._current_stats, 'maxl_polarization', self.pol[polidx])
-        setattr(self._current_stats, 'maxl_logl', maxloglr + lognl)
+        self._current_stats.maxl_phase = self.phases[phaseidx]
+        self._current_stats.maxl_polarization = self.pol[polidx]
+        self._current_stats.maxl_logl = maxloglr + lognl
         for mode in self.mode_names:
-            setattr(self._current_stats, f'scale_factor_{mode}',
-                    scales[mode][polidx])
+            setattr(self._current_stats, f"scale_factor_{mode}", scales[mode][polidx])
         # compute the marginalized log likelihood; this is the same as
         # special.logsumexp(loglr), but is faster since we already have the
         # max
         loglr -= maxloglr
         numpy.exp(loglr, out=loglr)
-        marglogl = maxloglr + numpy.log(loglr.sum()) + lognl \
-            - numpy.log(loglr.size)
+        marglogl = maxloglr + numpy.log(loglr.sum()) + lognl - numpy.log(loglr.size)
         return float(marglogl)
 
     @property
     def multi_signal_support(self):
-        """ The list of classes that this model supports in a multi-signal
+        """The list of classes that this model supports in a multi-signal
         likelihood
         """
         return [type(self)]
 
     @catch_waveform_error
     def multi_loglikelihood(self, models):
-        """ Calculate a multi-model (signal) likelihood
-        """
+        """Calculate a multi-model (signal) likelihood"""
         if any(m.sample_snrs for m in models + [self]):
-            raise NotImplementedError("multi-signal likelihoods are not "
-                                      "supported when sampling SNRs")
+            raise NotImplementedError(
+                "multi-signal likelihoods are not supported when sampling SNRs"
+            )
         # Generate the waveforms for each submodel; since SNRs are not
         # sampled, each only has a single (summed) mode
         wfs = [m.get_waveforms() for m in models + [self]]
         # combine into a single waveform
         combine = {}
         for det in self.data:
-            mlen = max(len(x) for wf in wfs for x in wf[det]['summed'])
+            mlen = max(len(x) for wf in wfs for x in wf[det]["summed"])
             summed = []
             for idx in range(4):
-                terms = [wf[det]['summed'][idx].copy() for wf in wfs]
+                terms = [wf[det]["summed"][idx].copy() for wf in wfs]
                 for x in terms:
                     x.resize(mlen)
                 summed.append(sum(terms))
-            combine[det] = {'summed': tuple(summed)}
+            combine[det] = {"summed": tuple(summed)}
         self._current_wfs = combine
         return self._loglikelihood()

@@ -1,15 +1,44 @@
+import hashlib
+import logging
 import os
 import time
-import logging
 from urllib.error import HTTPError
 from urllib.parse import urlparse
-import hashlib
-from astropy.utils.data import download_file
-from .hdf import *
-from .record import *
-from .gracedb import *
 
-logger = logging.getLogger('pycbc.io')
+from astropy.utils.data import download_file
+
+from .gracedb import (
+    CandidateForGraceDB,
+    gracedb_tag_with_version,
+)
+from .hdf import (
+    DataFromFiles,
+    DictArray,
+    FileData,
+    ForegroundTriggers,
+    HFile,
+    MultiifoStatmapData,
+    ReadByTemplate,
+    SingleDetTriggers,
+    StatmapData,
+    chisq_choices,
+    combine_and_copy,
+    dump_pickle_to_hdf,
+    dump_state,
+    get_all_subkeys,
+    get_chisq_from_file_choice,
+    load_hdf5_to_dict,
+    load_state,
+    name_all_datasets,
+    recursively_save_dict_contents_to_group,
+    save_dict_to_hdf5,
+)
+from .record import (
+    FieldArray,
+    WaveformArray,
+)
+
+logger = logging.getLogger(__name__)
 
 # Backup locations for the GWOSC data files used by the test suite / examples,
 # in gwastro/pycbc_data.  Binary frame/ROM files are stored as release assets
@@ -44,7 +73,8 @@ _JSON_API_HOSTS = ("gwosc.org/", "gw-openscience.org/")
 
 
 def _candidate_urls(url):
-    """Ordered list of URLs to try for ``url``.
+    """
+    Ordered list of URLs to try for ``url``.
 
     Accessing GWOSC / the DCC directly from GitHub Actions frequently fails,
     and the files the test suite / examples / tutorials ask for there are
@@ -55,18 +85,19 @@ def _candidate_urls(url):
     direct request outside Actions is very likely for a file that is not in
     the mirror.
     """
-    if (os.getenv("GITHUB_ACTIONS") == "true"
-            and any(host in url for host in _MIRRORED_HOSTS)):
+    if os.getenv("GITHUB_ACTIONS") == "true" and any(
+        host in url for host in _MIRRORED_HOSTS
+    ):
         basename = os.path.basename(urlparse(url).path)
-        if basename.endswith(('gwf', 'hdf5')):
+        if basename.endswith(("gwf", "hdf5")):
             candidates = [
                 base_lfs_backup_url.format(basename),
                 base_lfs_media_url.format(basename),
                 url,
             ]
         elif any(host in url for host in _JSON_API_HOSTS):
-            hh = hashlib.md5(url.strip().lower().encode('utf-8')).hexdigest()
-            candidates = [base_backup_url.format(hh + '.json'), url]
+            hh = hashlib.md5(url.strip().lower().encode("utf-8")).hexdigest()
+            candidates = [base_backup_url.format(hh + ".json"), url]
         else:
             candidates = [url]
     else:
@@ -78,7 +109,8 @@ def _candidate_urls(url):
 
 
 def get_file(url, retry=5, backoff_cap=5, **args):
-    """Retrieve a file, retrying with back-off and falling back to backups.
+    """
+    Retrieve a file, retrying with back-off and falling back to backups.
 
     Wraps :func:`astropy.utils.data.download_file`, adding bounded
     exponential back-off between attempts and, for GWOSC / DCC URLs fetched
@@ -96,6 +128,7 @@ def get_file(url, retry=5, backoff_cap=5, **args):
         Maximum number of attempts per candidate location.
     backoff_cap : int
         Upper bound, in seconds, on the wait between attempts.
+
     """
     if retry < 1:
         raise ValueError(f"retry must be a positive integer, got {retry}")
@@ -112,22 +145,56 @@ def get_file(url, retry=5, backoff_cap=5, **args):
                 if exc.code in _NO_RETRY_HTTP_CODES:
                     logger.warning(
                         "%s returned HTTP %d; not retrying this location",
-                        cand, exc.code
+                        cand,
+                        exc.code,
                     )
                     break
                 logger.warning(
-                    "Failed on attempt %d to download %s (HTTP %d)",
-                    i, cand, exc.code
+                    "Failed on attempt %d to download %s (HTTP %d)", i, cand, exc.code
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 # Any other failure (URLError, ContentTooShortError, socket
                 # timeout, ...) is treated as transient and retried.
                 last_exc = exc
                 logger.warning(
                     "Failed on attempt %d to download %s (%s)",
-                    i, cand, type(exc).__name__
+                    i,
+                    cand,
+                    type(exc).__name__,
                 )
             if i < retry:
-                time.sleep(min(backoff_cap, 2 ** i))
+                time.sleep(min(backoff_cap, 2**i))
     logger.error("Giving up on %s", url)
     raise last_exc
+
+
+__all__ = [
+    "CandidateForGraceDB",
+    "DataFromFiles",
+    "DictArray",
+    "FieldArray",
+    "FileData",
+    "ForegroundTriggers",
+    "HFile",
+    "MultiifoStatmapData",
+    "ReadByTemplate",
+    "SingleDetTriggers",
+    "StatmapData",
+    "WaveformArray",
+    "base_backup_url",
+    "base_lfs_backup_url",
+    "base_lfs_media_url",
+    "chisq_choices",
+    "combine_and_copy",
+    "dump_pickle_to_hdf",
+    "dump_state",
+    "get_all_subkeys",
+    "get_chisq_from_file_choice",
+    "get_file",
+    "gracedb_tag_with_version",
+    "load_hdf5_to_dict",
+    "load_state",
+    "name_all_datasets",
+    "recursively_save_dict_contents_to_group",
+    "save_dict_to_hdf5",
+]

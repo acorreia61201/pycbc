@@ -28,22 +28,31 @@ workflows. For details about this module and its capabilities see here:
 https://ldas-jobs.ligo.caltech.edu/~cbc/docs/pycbc/NOTYETCREATED.html
 """
 
-
-import os
 import logging
+import os
+from pathlib import Path
 
-from pycbc.workflow.core import FileList, make_analysis_dir
-from pycbc.workflow.jobsetup import (select_matchedfilter_class,
-                                     sngl_ifo_job_setup,
-                                     multi_ifo_coherent_job_setup)
+from pycbc.workflow.core import FileList
+from pycbc.workflow.jobsetup import (
+    multi_ifo_coherent_job_setup,
+    multi_ifo_job_setup,
+    select_matchedfilter_class,
+    sngl_ifo_job_setup,
+)
 
-logger = logging.getLogger('pycbc.workflow.matched_filter')
+logger = logging.getLogger(__name__)
 
 
-def setup_matchedfltr_workflow(workflow, science_segs, datafind_outs,
-                               tmplt_banks, output_dir=None,
-                               injection_file=None, tags=None):
-    '''
+def setup_matchedfltr_workflow(
+    workflow,
+    science_segs,
+    datafind_outs,
+    tmplt_banks,
+    output_dir=None,
+    injection_file=None,
+    tags=None,
+):
+    """
     This function aims to be the gateway for setting up a set of matched-filter
     jobs in a workflow. This function is intended to support multiple
     different ways/codes that could be used for doing this. For now the only
@@ -53,7 +62,7 @@ def setup_matchedfltr_workflow(workflow, science_segs, datafind_outs,
     there is data and a template bank file.
 
     Parameters
-    -----------
+    ----------
     Workflow : pycbc.workflow.core.Workflow
         The workflow instance that the coincidence jobs will be added to.
     science_segs : ifo-keyed dictionary of igwn_segments.segmentlist instances
@@ -81,43 +90,65 @@ def setup_matchedfltr_workflow(workflow, science_segs, datafind_outs,
         any intermediate products produced within this stage of the workflow.
         If you require access to any intermediate products produced at this
         stage you can call the various sub-functions directly.
-    '''
+
+    """
     if tags is None:
         tags = []
     logger.info("Entering matched-filtering setup module.")
-    make_analysis_dir(output_dir)
     cp = workflow.cp
 
     # Parse for options in .ini file
-    mfltrMethod = cp.get_opt_tags("workflow-matchedfilter", "matchedfilter-method",
-                                  tags)
+    mfltr_method = cp.get_opt_tags(
+        "workflow-matchedfilter", "matchedfilter-method", tags
+    )
+    match_fltr_exe = Path(cp.get("executables", "inspiral")).name
 
     # Could have a number of choices here
-    if mfltrMethod == "WORKFLOW_INDEPENDENT_IFOS":
+    if mfltr_method == "WORKFLOW_MULTIPLE_IFOS" and (
+        match_fltr_exe == "pycbc_multi_inspiral"
+    ):
         logger.info("Adding matched-filter jobs to workflow.")
-        inspiral_outs = setup_matchedfltr_dax_generated(workflow, science_segs,
-                                      datafind_outs, tmplt_banks, output_dir,
-                                      injection_file=injection_file,
-                                      tags=tags)
-    elif mfltrMethod == "WORKFLOW_MULTIPLE_IFOS":
+        inspiral_outs = setup_matchedfltr_dax_generated_multi(
+            workflow,
+            science_segs,
+            datafind_outs,
+            tmplt_banks,
+            output_dir,
+            injection_file=injection_file,
+            tags=tags,
+        )
+    elif mfltr_method in ["WORKFLOW_INDEPENDENT_IFOS", "WORKFLOW_MULTIPLE_IFOS"]:
         logger.info("Adding matched-filter jobs to workflow.")
-        inspiral_outs = setup_matchedfltr_dax_generated_multi(workflow,
-                                      science_segs, datafind_outs, tmplt_banks,
-                                      output_dir, injection_file=injection_file,
-                                      tags=tags)
+        inspiral_outs = setup_matchedfltr_dax_generated(
+            workflow,
+            science_segs,
+            datafind_outs,
+            tmplt_banks,
+            output_dir,
+            injection_file=injection_file,
+            tags=tags,
+            multi_ifo=(mfltr_method == "WORKFLOW_MULTIPLE_IFOS"),
+        )
     else:
-        errMsg = "Matched filter method not recognized. Must be one of "
-        errMsg += "WORKFLOW_INDEPENDENT_IFOS or WORKFLOW_MULTIPLE_IFOS."
-        raise ValueError(errMsg)
+        err_msg = "Matched filter method not recognized. Must be one of "
+        err_msg += "WORKFLOW_INDEPENDENT_IFOS or WORKFLOW_MULTIPLE_IFOS."
+        raise ValueError(err_msg)
 
     logger.info("Leaving matched-filtering setup module.")
     return inspiral_outs
 
-def setup_matchedfltr_dax_generated(workflow, science_segs, datafind_outs,
-                                    tmplt_banks, output_dir,
-                                    injection_file=None,
-                                    tags=None):
-    '''
+
+def setup_matchedfltr_dax_generated(
+    workflow,
+    science_segs,
+    datafind_outs,
+    tmplt_banks,
+    output_dir,
+    injection_file=None,
+    tags=None,
+    multi_ifo=False,
+):
+    """
     Setup matched-filter jobs that are generated as part of the workflow.
     This
     module can support any matched-filter code that is similar in principle to
@@ -125,7 +156,7 @@ def setup_matchedfltr_dax_generated(workflow, science_segs, datafind_outs,
     Executable and Job sub-classes (see jobutils.py).
 
     Parameters
-    -----------
+    ----------
     workflow : pycbc.workflow.core.Workflow
         The Workflow instance that the coincidence jobs will be added to.
     science_segs : ifo-keyed dictionary of igwn_segments.segmentlist instances
@@ -145,6 +176,9 @@ def setup_matchedfltr_dax_generated(workflow, science_segs, datafind_outs,
         A list of the tagging strings that will be used for all jobs created
         by this call to the workflow. An example might be ['BNSINJECTIONS'] or
         ['NOINJECTIONANALYSIS']. This will be used in output names.
+    multi_ifo : boolean, optional (default=False)
+        If True, set up multi-detector matched-filtering jobs across ``ifos``
+        using ``multi_ifo_job_setup``.
 
     Returns
     -------
@@ -153,7 +187,8 @@ def setup_matchedfltr_dax_generated(workflow, science_segs, datafind_outs,
         any intermediate products produced within this stage of the workflow.
         If you require access to any intermediate products produced at this
         stage you can call the various sub-functions directly.
-    '''
+
+    """
     if tags is None:
         tags = []
     # Need to get the exe to figure out what sections are analysed, what is
@@ -162,33 +197,65 @@ def setup_matchedfltr_dax_generated(workflow, science_segs, datafind_outs,
 
     cp = workflow.cp
     ifos = science_segs.keys()
-    match_fltr_exe = os.path.basename(cp.get('executables','inspiral'))
+    match_fltr_exe = os.path.basename(cp.get("executables", "inspiral"))
     # Select the appropriate class
     exe_class = select_matchedfilter_class(match_fltr_exe)
 
     # Set up class for holding the banks
     inspiral_outs = FileList([])
 
+    if multi_ifo:
+        logger.info("Setting up matched-filtering for %s.", " ".join(sorted(ifos)))
+        return multi_ifo_job_setup(
+            workflow,
+            ifos,
+            inspiral_outs,
+            exe_class,
+            science_segs,
+            datafind_outs,
+            output_dir,
+            injection_file=injection_file,
+            parents=tmplt_banks,
+            tags=tags,
+        )
+
     # Matched-filtering is done independently for different ifos, but might not be!
     # If we want to use multi-detector matched-filtering or something similar to this
     # it would probably require a new module
     for ifo in ifos:
         logger.info("Setting up matched-filtering for %s.", ifo)
-        job_instance = exe_class(workflow.cp, 'inspiral', ifo=ifo,
-                                               out_dir=output_dir,
-                                               injection_file=injection_file,
-                                               tags=tags)
+        job_instance = exe_class(
+            workflow.cp,
+            "inspiral",
+            ifo=ifo,
+            out_dir=output_dir,
+            injection_file=injection_file,
+            tags=tags,
+        )
 
-        sngl_ifo_job_setup(workflow, ifo, inspiral_outs, job_instance,
-                           science_segs[ifo], datafind_outs,
-                           parents=tmplt_banks, allow_overlap=False)
+        sngl_ifo_job_setup(
+            workflow,
+            ifo,
+            inspiral_outs,
+            job_instance,
+            science_segs[ifo],
+            datafind_outs,
+            parents=tmplt_banks,
+            allow_overlap=False,
+        )
     return inspiral_outs
 
-def setup_matchedfltr_dax_generated_multi(workflow, science_segs, datafind_outs,
-                                          tmplt_banks, output_dir,
-                                          injection_file=None,
-                                          tags=None):
-    '''
+
+def setup_matchedfltr_dax_generated_multi(
+    workflow,
+    science_segs,
+    datafind_outs,
+    tmplt_banks,
+    output_dir,
+    injection_file=None,
+    tags=None,
+):
+    """
     Setup matched-filter jobs that are generated as part of the workflow in
     which a single job reads in and generates triggers over multiple ifos.
     This module can support any matched-filter code that is similar in
@@ -196,7 +263,7 @@ def setup_matchedfltr_dax_generated_multi(workflow, science_segs, datafind_outs,
     needed to define Executable and Job sub-classes (see jobutils.py).
 
     Parameters
-    -----------
+    ----------
     workflow : pycbc.workflow.core.Workflow
         The Workflow instance that the coincidence jobs will be added to.
     science_segs : ifo-keyed dictionary of igwn_segments.segmentlist instances
@@ -225,7 +292,8 @@ def setup_matchedfltr_dax_generated_multi(workflow, science_segs, datafind_outs,
         any intermediate products produced within this stage of the workflow.
         If you require access to any intermediate products produced at this
         stage you can call the various sub-functions directly.
-    '''
+
+    """
     if tags is None:
         tags = []
     # Need to get the exe to figure out what sections are analysed, what is
@@ -234,64 +302,60 @@ def setup_matchedfltr_dax_generated_multi(workflow, science_segs, datafind_outs,
 
     cp = workflow.cp
     ifos = sorted(science_segs.keys())
-    match_fltr_exe = os.path.basename(cp.get('executables','inspiral'))
+    match_fltr_exe = os.path.basename(cp.get("executables", "inspiral"))
 
     # List for holding the output
     inspiral_outs = FileList([])
 
-    logger.info("Setting up matched-filtering for %s.", ' '.join(ifos))
+    logger.info("Setting up matched-filtering for %s.", " ".join(ifos))
 
-    if match_fltr_exe == 'pycbc_multi_inspiral':
+    if match_fltr_exe == "pycbc_multi_inspiral":
         exe_class = select_matchedfilter_class(match_fltr_exe)
-        bool_sg = ['make_sky_grid' in f.description for f in datafind_outs]
+        bool_sg = ["make_sky_grid" in f.description for f in datafind_outs]
         n_sg = sum(bool_sg)
         if n_sg == 0:
-            cp.set('inspiral', 'ra',
-                   cp.get('workflow', 'ra'))
-            cp.set('inspiral', 'dec',
-                   cp.get('workflow', 'dec'))
+            cp.set("inspiral", "ra", cp.get("workflow", "ra"))
+            cp.set("inspiral", "dec", cp.get("workflow", "dec"))
         elif n_sg > 1:
-            msg = f'{datafind_outs} has {n_sg} sky-grid files, '
-            msg += 'instead of only one.'
+            msg = f"{datafind_outs} has {n_sg} sky-grid files, "
+            msg += "instead of only one."
             raise RuntimeError(msg)
-        # Code lines for Fermi GBM are commented out for the time being
-        # from pycbc.workflow.grb_utils import get_sky_grid_scale
-        # if cp.has_option("jitter_skyloc", "apply-fermi-error"):
-        #     cp.set('inspiral', 'sky-error',
-        #            str(get_sky_grid_scale(float(cp.get('workflow',
-        #                                                'sky-error')))))
-        # else:
-        #     cp.set('inspiral', 'sky-error',
-        #            str(get_sky_grid_scale(float(cp.get('workflow',
-        #                                                'sky-error')),
-        #                                   sigma_sys=0.0)))
-        # cp.set('inspiral', 'trigger-time',\
-        #        cp.get('workflow', 'trigger-time'))
-        # cp.set('inspiral', 'block-duration',
-        #        str(abs(science_segs[ifos[0]][0]) - \
-        #                2 * int(cp.get('inspiral', 'pad-data'))))
 
-        job_instance = exe_class(workflow.cp, 'inspiral', ifo=ifos,
-                                 out_dir=output_dir,
-                                 injection_file=injection_file,
-                                 tags=tags)
+        job_instance = exe_class(
+            workflow.cp,
+            "inspiral",
+            ifo=ifos,
+            out_dir=output_dir,
+            injection_file=injection_file,
+            tags=tags,
+        )
         if cp.has_option("workflow", "do-long-slides") and "slide" in tags[-1]:
             slide_num = int(tags[-1].replace("slide", ""))
-            logger.info(
-                "Setting up matched-filtering for slide %d",
-                slide_num
-            )
+            logger.info("Setting up matched-filtering for slide %d", slide_num)
             slide_shift = int(cp.get("inspiral", "segment-length"))
-            time_slide_dict = {ifo: (slide_num + 1) * ix * slide_shift
-                               for ix, ifo in enumerate(ifos)}
-            multi_ifo_coherent_job_setup(workflow, inspiral_outs, job_instance,
-                                         science_segs, datafind_outs,
-                                         output_dir, parents=tmplt_banks,
-                                         slide_dict=time_slide_dict)
+            time_slide_dict = {
+                ifo: (slide_num + 1) * ix * slide_shift for ix, ifo in enumerate(ifos)
+            }
+            multi_ifo_coherent_job_setup(
+                workflow,
+                inspiral_outs,
+                job_instance,
+                science_segs,
+                datafind_outs,
+                output_dir,
+                parents=tmplt_banks,
+                slide_dict=time_slide_dict,
+            )
         else:
-            multi_ifo_coherent_job_setup(workflow, inspiral_outs, job_instance,
-                                         science_segs, datafind_outs,
-                                         output_dir, parents=tmplt_banks)
+            multi_ifo_coherent_job_setup(
+                workflow,
+                inspiral_outs,
+                job_instance,
+                science_segs,
+                datafind_outs,
+                output_dir,
+                parents=tmplt_banks,
+            )
     else:
         # Select the appropriate class
         raise ValueError("Not currently supported.")
