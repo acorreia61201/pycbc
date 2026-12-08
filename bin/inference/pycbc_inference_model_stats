@@ -33,6 +33,7 @@ import tqdm
 import pycbc
 from pycbc.inference import models
 from pycbc.inference.io import loadfile
+from pycbc.inference.option_utils import ParseLabelArg
 from pycbc.io import FieldArray
 from pycbc.pool import choose_pool
 from pycbc.workflow import WorkflowConfigParser
@@ -85,10 +86,42 @@ parser.add_argument(
     "(demarginalized) parameters. Runs that use the same "
     "seed and the same input give identical output.",
 )
+parser.add_argument(
+    "--parameters",
+    type=str,
+    nargs="+",
+    metavar="PARAM[:NAME]",
+    action=ParseLabelArg,
+    default=None,
+    help="Additional parameters to write to the output file. Each PARAM "
+    "can be any parameter in the samples group of the input file, any of "
+    "the model stats calculated by this program (loglikelihood, logprior, "
+    "etc.), or any function of them; syntax for functions is python, and "
+    "any numpy math function may be used. The result is written to the "
+    "samples group under NAME; if no NAME is given, PARAM is used. "
+    "For example, 'mass1+mass2:mtotal' writes a 'mtotal' dataset. "
+    "Tip: enclose arguments in single quotes so that special characters "
+    "are not interpreted by the shell.",
+)
+parser.add_argument(
+    "--skip-model",
+    action="store_true",
+    default=False,
+    help="Do not load the model or evaluate it at each sample. Only the "
+    "parameters given by --parameters are calculated and written to the "
+    "output file. Requires --parameters; cannot be used with "
+    "--reconstruct-parameters.",
+)
 
 
 # parse command line
 opts = parser.parse_args()
+
+if opts.skip_model:
+    if opts.parameters is None:
+        parser.error("--skip-model requires --parameters")
+    if opts.reconstruct_parameters:
+        parser.error("--skip-model cannot be used with --reconstruct-parameters")
 
 # check that the output file doesn't already exist
 if os.path.exists(opts.output_file) and not opts.force:
@@ -101,32 +134,34 @@ if use_mpi:
     opts.verbose &= rank == 0
 pycbc.init_logging(opts.verbose)
 
-# load the config file to get the model
-logger.info("Loading config file")
-if opts.config_file is None:
-    # try to load the config file from the input file
-    try:
-        with loadfile(opts.input_file, "r") as fp:
-            cp = fp.read_config_file()
-    except ValueError as err:
-        raise ValueError(
-            f"no config file found in {opts.input_file}; please provide one "
-            "using the --config-file"
-        ) from err
-else:
-    cp = WorkflowConfigParser(opts.config_file)
 
-# the seed has to be set before the model is created; marginalized models
-# draw their marginalization points at construction
-numpy.random.seed(opts.seed)
-logger.info("Using seed %i", opts.seed)
+def load_model():
+    """Loads the model from the config file."""
+    logger.info("Loading config file")
+    if opts.config_file is None:
+        # try to load the config file from the input file
+        try:
+            with loadfile(opts.input_file, "r") as fp:
+                cp = fp.read_config_file()
+        except ValueError as err:
+            raise ValueError(
+                f"no config file found in {opts.input_file}; please provide one "
+                "using the --config-file"
+            ) from err
+    else:
+        cp = WorkflowConfigParser(opts.config_file)
 
-# now load the model
-logger.info("Loading model")
-model = models.read_from_config(cp)
-# turn off any sampling transforms as we'll be passing in parameters directly
-# from the variable parameter space
-model.sampling_transforms = None
+    # the seed has to be set before the model is created; marginalized models
+    # draw their marginalization points at construction
+    numpy.random.seed(opts.seed)
+    logger.info("Using seed %i", opts.seed)
+
+    logger.info("Loading model")
+    model = models.read_from_config(cp)
+    # turn off any sampling transforms as we'll be passing in parameters
+    # directly from the variable parameter space
+    model.sampling_transforms = None
+    return model
 
 
 # create function for calling the model to get the stats
@@ -152,48 +187,79 @@ def callmodel(arg):
     return stats, rec
 
 
-# these help for parallelization for MPI
-models._global_instance = callmodel
-model_call = models._call_global_model
+def read_flat(fp, names):
+    """Reads the given datasets from the samples group, flattened."""
+    return {p: fp[fp.samples_group][p][()].flatten() for p in names}
 
-pool = choose_pool(processes=opts.nprocesses)
 
-logger.info("Getting samples")
+# we'll need the shape and the names of the available parameters; all the
+# arrays in the samples group should have the same shape
 with loadfile(opts.input_file, "r") as fp:
-    # we'll need the shape; all the arrays in the samples group should have the
-    # same shape
-    pick = next(iter(fp[fp.samples_group].keys()))
-    shape = fp[fp.samples_group][pick].shape
-    samples = {}
-    for p in model.variable_params:
-        samples[p] = fp[fp.samples_group][p][()].flatten()
+    samples_group = fp.samples_group
+    file_params = list(fp[samples_group].keys())
+    shape = fp[samples_group][file_params[0]].shape
 
-# convert the samples array to a FieldArray for easy iteration over
-samples = FieldArray.from_kwargs(**samples)
-logger.info("Loaded %i samples", samples.size)
+if not opts.skip_model:
+    model = load_model()
 
-# get the stats
-logger.info("Calculating stats")
-data = list(tqdm.tqdm(pool.imap(model_call, enumerate(samples)), total=len(samples)))
-stats = [x[0] for x in data]
-rec = [x[1] for x in data]
+    # these help for parallelization for MPI
+    models._global_instance = callmodel
+    model_call = models._call_global_model
+
+    pool = choose_pool(processes=opts.nprocesses)
+
+    logger.info("Getting samples")
+    with loadfile(opts.input_file, "r") as fp:
+        samples = read_flat(fp, model.variable_params)
+
+    # convert the samples array to a FieldArray for easy iteration over
+    samples = FieldArray.from_kwargs(**samples)
+    logger.info("Loaded %i samples", samples.size)
+
+    # get the stats
+    logger.info("Calculating stats")
+    data = list(
+        tqdm.tqdm(pool.imap(model_call, enumerate(samples)), total=len(samples))
+    )
+    stats = [x[0] for x in data]
+    rec = [x[1] for x in data]
 
 # write to the output file
 logger.info("Copying input to output")
 shutil.copy(opts.input_file, opts.output_file)
 
-logger.info("Writing stats to output")
 out = loadfile(opts.output_file, "a")
-idx = range(len(stats))
-for pi, p in enumerate(model.default_stats):
-    vals = numpy.array([stats[ii][pi] for ii in idx]).reshape(shape)
-    out.write_data(p, vals, path=fp.samples_group, append=False)
 
-if opts.reconstruct_parameters:
-    logger.info("Writing reconstructed parameters")
-    for p in rec[0]:
-        vals = numpy.array([r[p] for r in rec]).reshape(shape)
-        out.write_data(p, vals, path=fp.samples_group, append=False)
+if not opts.skip_model:
+    logger.info("Writing stats to output")
+    idx = range(len(stats))
+    for pi, p in enumerate(model.default_stats):
+        vals = numpy.array([stats[ii][pi] for ii in idx]).reshape(shape)
+        out.write_data(p, vals, path=samples_group, append=False)
+
+    if opts.reconstruct_parameters:
+        logger.info("Writing reconstructed parameters")
+        for p in rec[0]:
+            vals = numpy.array([r[p] for r in rec]).reshape(shape)
+            out.write_data(p, vals, path=samples_group, append=False)
+
+if opts.parameters is not None:
+    # read from the output file so that functions of the stats we just
+    # wrote (e.g. 'loglikelihood - logprior') can be evaluated
+    available = list(out[samples_group].keys())
+    needed = FieldArray.parse_parameters(opts.parameters, available)
+    logger.info("Calculating parameters %s", ", ".join(opts.parameters))
+    arr = FieldArray.from_kwargs(**read_flat(out, needed))
+    for p in opts.parameters:
+        name = opts.parameters_labels[p]
+        vals = numpy.asarray(arr[p])
+        if vals.size != arr.size:
+            raise ValueError(
+                f"parameter {p} does not give one value per sample; "
+                f"got {vals.size} values for {arr.size} samples"
+            )
+        logger.info("Writing %s", name)
+        out.write_data(name, vals.reshape(shape), path=samples_group, append=False)
 
 out.close()
 logger.info("Done")
