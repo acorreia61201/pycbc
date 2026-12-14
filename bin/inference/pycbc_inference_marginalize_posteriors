@@ -45,11 +45,15 @@ the output instead contains the union of the parameters across all input
 files. Any sample drawn from a file that lacks one of these parameters has the
 parameter filled in, either with a fixed value given by
 ``--missing-param-values`` (e.g., to set the amplitudes of modes that are
-absent from a model to zero) or, otherwise, with a random draw from that
-parameter's prior. Priors are read from the config files stored in the input
-files; it is an error for a parameter to have different priors in different
-input files. Parameters that are missing from a file and have neither a prior
-nor a fixed value (e.g., derived parameters) are filled with NaN.
+absent from a model to zero) or, otherwise, with a random draw from a uniform
+distribution spanning the smallest minimum to the largest maximum of that
+parameter's priors across all input files. For example, if a parameter has a
+prior on [0, 2) in one file and [0, 5) in another, any file that lacks it has
+it drawn uniformly from [0, 5). Priors are read from the config files stored in
+the input files. A warning is printed if any of a parameter's priors are not
+uniform, and an error is raised if any of them does not have finite bounds.
+Parameters that are missing from a file and have neither a prior nor a fixed
+value (e.g., derived parameters) are filled with NaN.
 """
 
 import argparse
@@ -97,82 +101,71 @@ def isthesame(current_val, val):
     return issame
 
 
-def _normalize_prior_value(val):
-    """Normalizes a prior option value so that equivalent settings compare
-    equal (e.g., ``'1'`` and ``'1.0'``)."""
-    val = val.strip()
-    try:
-        return float(val)
-    except ValueError:
-        return " ".join(val.split())
+# prior names that are uniform within their bounds; drawing uniformly between
+# the bounds reproduces these priors exactly
+UNIFORM_PRIORS = {"uniform", "uniform_angle"}
 
 
-def read_priors(fp):
-    """Reads the prior distributions from the config file stored in an
-    inference file.
+def read_prior_bounds(fp):
+    """Reads the bounds of the prior distributions from the config file stored
+    in an inference file.
 
     Returns
     -------
     dict :
         Dictionary mapping each parameter name to a tuple of
-        ``(distribution, signature)``, where ``signature`` is a hashable
-        description of the prior section (the parameters it covers and its
-        normalized options) used to check that priors agree across files.
+        ``(min, max, name)``, where ``name`` is the name of the prior
+        distribution. ``min`` and ``max`` are None if the distribution does
+        not have bounds on the parameter.
     """
     cp = fp.read_config_file()
-    defaults = set(cp.defaults().keys())
-    priors = {}
+    bounds = {}
     for subsection in cp.get_subsections("prior"):
         name = cp.get_opt_tag("prior", "name", subsection)
         dist = distribs[name].from_config(cp, "prior", subsection)
-        section = f"prior-{subsection}"
-        opts = tuple(
-            sorted(
-                (key, _normalize_prior_value(val))
-                for key, val in cp.items(section)
-                if key not in defaults
-            )
-        )
-        signature = (tuple(sorted(dist.params)), opts)
+        dist_bounds = getattr(dist, "bounds", {})
         for param in dist.params:
-            priors[param] = (dist, signature)
-    return priors
+            if param in dist_bounds:
+                bnd = dist_bounds[param]
+                bounds[param] = (float(bnd.min), float(bnd.max), name)
+            else:
+                bounds[param] = (None, None, name)
+    return bounds
 
 
-def get_common_priors(fps, filenames):
-    """Reads the priors from all of the given files and checks that any
-    parameter appearing in more than one file uses the same prior.
+def get_prior_ranges(fps, filenames):
+    """Reads the priors from all of the given files and gets, for every
+    parameter, the range spanning the smallest minimum to the largest maximum
+    of that parameter's priors across all files.
 
     Returns
     -------
     dict :
-        Dictionary mapping parameter names to the distribution to use for
-        drawing that parameter.
-
-    Raises
-    ------
-    ValueError :
-        If a parameter has different priors in different files.
+        Dictionary mapping each parameter name to a tuple of
+        ``(min, max, names, errors)``, where ``names`` is the set of prior
+        distribution names used for the parameter, and ``errors`` is a list of
+        reasons the range could not be determined (empty if it could be).
     """
-    common = {}
-    sources = {}
+    ranges = {}
     for fp, fn in zip(fps, filenames):
         try:
-            priors = read_priors(fp)
+            bounds = read_prior_bounds(fp)
         except ValueError as err:
             raise ValueError(f"Could not read priors from {fn}: {err}")
-        for param, (dist, signature) in priors.items():
-            if param not in common:
-                common[param] = (dist, signature)
-                sources[param] = fn
-            elif common[param][1] != signature:
-                raise ValueError(
-                    f"Parameter {param} does not have the same prior in "
-                    f"{sources[param]} and {fn}:\n"
-                    f"  {sources[param]}: {common[param][1]}\n"
-                    f"  {fn}: {signature}"
+        for param, (pmin, pmax, name) in bounds.items():
+            gmin, gmax, names, errors = ranges.get(
+                param, (numpy.inf, -numpy.inf, set(), [])
+            )
+            names.add(name)
+            if pmin is None or not numpy.isfinite([pmin, pmax]).all():
+                errors.append(
+                    f"the {name} prior in {fn} does not have finite bounds"
                 )
-    return {param: dist for param, (dist, _) in common.items()}
+            else:
+                gmin = min(gmin, pmin)
+                gmax = max(gmax, pmax)
+            ranges[param] = (gmin, gmax, names, errors)
+    return ranges
 
 
 def parse_missing_param_values(args):
@@ -270,10 +263,10 @@ parser.add_argument(
     help="When combining multiple input files, write the union of the "
     "parameters across all files rather than only the parameters common to "
     "all files. Samples from a file that lacks a parameter have it filled "
-    "in with a random draw from the parameter's prior (read from the input "
-    "files' config files), unless a fixed value is given by "
-    "--missing-param-values. An error is raised if a parameter has "
-    "different priors in different files. Missing parameters that have no "
+    "in with a random draw from a uniform distribution spanning the smallest "
+    "minimum to the largest maximum of the parameter's priors across all "
+    "input files (read from the files' config files), unless a fixed value "
+    "is given by --missing-param-values. Missing parameters that have no "
     "prior and no fixed value are filled with NaN. If --parameters is given "
     "explicitly (without '*'), only those parameters are written.",
 )
@@ -319,8 +312,9 @@ if fill_missing and len(input_files) > 1:
         extra = sorted(all_params - common_params - set(params))
         params += extra
         labels.update({p: p for p in extra})
-    # read the priors from all files, checking that they agree
-    priors = get_common_priors(fps, input_files)
+    # get the range of the priors on each parameter across all files
+    prior_ranges = get_prior_ranges(fps, input_files)
+    warned = set()
     file_samples = []
     for fn, fp, fparams in zip(input_files, fps, file_params):
         # get the base fields needed to compute every output parameter; any
@@ -339,29 +333,36 @@ if fill_missing and len(input_files) > 1:
         # only once per file, so that every output parameter that depends on
         # it sees the same value
         fill = {}
-        draw_from_prior = {}
         for f in absent:
             value = fill_value_for(f, fixed_values)
             if value is not None:
                 logging.info("%s: setting missing %s to %s", fn, f, value)
                 fill[f] = numpy.full(nsamples, value)
-            elif f in priors:
-                # group by distribution so that parameters that share a
-                # (joint) prior are drawn together
-                draw_from_prior.setdefault(id(priors[f]), []).append(f)
+            elif f in prior_ranges:
+                pmin, pmax, names, errors = prior_ranges[f]
+                if errors:
+                    raise ValueError(
+                        f"Cannot draw missing parameter {f} for {fn}: "
+                        + "; ".join(errors)
+                    )
+                if f not in warned and not names <= UNIFORM_PRIORS:
+                    warnings.warn(
+                        f"Prior(s) on {f} include non-uniform distribution(s) "
+                        f"({', '.join(sorted(names))}); missing values will "
+                        "nonetheless be drawn uniformly between the bounds"
+                    )
+                    warned.add(f)
+                logging.info(
+                    "%s: drawing missing %s uniformly from [%s, %s)",
+                    fn, f, pmin, pmax
+                )
+                fill[f] = numpy.random.uniform(pmin, pmax, size=nsamples)
             else:
                 warnings.warn(
                     f"{fn} does not have parameter {f}, and no prior or "
                     "fixed value was found for it; filling with NaN"
                 )
                 fill[f] = numpy.full(nsamples, numpy.nan)
-        for fields in draw_from_prior.values():
-            logging.info(
-                "%s: drawing missing %s from prior", fn, ", ".join(fields)
-            )
-            draw = priors[fields[0]].rvs(size=nsamples)
-            for f in fields:
-                fill[f] = numpy.asarray(draw[f], dtype=float)
         if fill:
             fsamples = fsamples.add_fields(
                 list(fill.values()), names=list(fill.keys())
@@ -549,4 +550,5 @@ fp.copy_info(out, ignore=skip_groups)
 for fp in fps:
     fp.close()
 out.close()
+
 
