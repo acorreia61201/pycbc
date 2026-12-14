@@ -36,9 +36,27 @@ written when multiple files are combined. All other groups, unless explicitly
 skipped (see the --skip-groups option), will be written using the first file.
 No attempt is made to check that the data in these other groups is the same
 across combined files.
+
+Combining files with different parameters
+-----------------------------------------
+By default, only parameters common to all input files are written. If
+``--fill-missing-params`` is given (or ``--missing-param-values`` is used),
+the output instead contains the union of the parameters across all input
+files. Any sample drawn from a file that lacks one of these parameters has the
+parameter filled in, either with a fixed value given by
+``--missing-param-values`` (e.g., to set the amplitudes of modes that are
+absent from a model to zero) or, otherwise, with a random draw from that
+parameter's prior. Priors are read from the config files stored in the input
+files; it is an error for a parameter to have different priors in different
+input files. Parameters that are missing from a file and have neither a prior
+nor a fixed value (e.g., derived parameters) are filled with NaN.
 """
 
+import argparse
+import copy
+import fnmatch
 import os
+import logging
 import re
 import warnings
 
@@ -46,6 +64,7 @@ import numpy
 from scipy.special import logsumexp
 
 import pycbc
+from pycbc.distributions import distribs
 from pycbc.inference.io import (
     PosteriorFile,
     ResultsArgumentParser,
@@ -53,6 +72,7 @@ from pycbc.inference.io import (
     results_from_cli,
 )
 from pycbc.inference.io.base_hdf import format_attr
+from pycbc.io.record import FieldArray
 
 
 def isthesame(current_val, val):
@@ -75,6 +95,110 @@ def isthesame(current_val, val):
         issame = issame.all()
     # we didn't have an array, assume it was a single value
     return issame
+
+
+def _normalize_prior_value(val):
+    """Normalizes a prior option value so that equivalent settings compare
+    equal (e.g., ``'1'`` and ``'1.0'``)."""
+    val = val.strip()
+    try:
+        return float(val)
+    except ValueError:
+        return " ".join(val.split())
+
+
+def read_priors(fp):
+    """Reads the prior distributions from the config file stored in an
+    inference file.
+
+    Returns
+    -------
+    dict :
+        Dictionary mapping each parameter name to a tuple of
+        ``(distribution, signature)``, where ``signature`` is a hashable
+        description of the prior section (the parameters it covers and its
+        normalized options) used to check that priors agree across files.
+    """
+    cp = fp.read_config_file()
+    defaults = set(cp.defaults().keys())
+    priors = {}
+    for subsection in cp.get_subsections("prior"):
+        name = cp.get_opt_tag("prior", "name", subsection)
+        dist = distribs[name].from_config(cp, "prior", subsection)
+        section = f"prior-{subsection}"
+        opts = tuple(
+            sorted(
+                (key, _normalize_prior_value(val))
+                for key, val in cp.items(section)
+                if key not in defaults
+            )
+        )
+        signature = (tuple(sorted(dist.params)), opts)
+        for param in dist.params:
+            priors[param] = (dist, signature)
+    return priors
+
+
+def get_common_priors(fps, filenames):
+    """Reads the priors from all of the given files and checks that any
+    parameter appearing in more than one file uses the same prior.
+
+    Returns
+    -------
+    dict :
+        Dictionary mapping parameter names to the distribution to use for
+        drawing that parameter.
+
+    Raises
+    ------
+    ValueError :
+        If a parameter has different priors in different files.
+    """
+    common = {}
+    sources = {}
+    for fp, fn in zip(fps, filenames):
+        try:
+            priors = read_priors(fp)
+        except ValueError as err:
+            raise ValueError(f"Could not read priors from {fn}: {err}")
+        for param, (dist, signature) in priors.items():
+            if param not in common:
+                common[param] = (dist, signature)
+                sources[param] = fn
+            elif common[param][1] != signature:
+                raise ValueError(
+                    f"Parameter {param} does not have the same prior in "
+                    f"{sources[param]} and {fn}:\n"
+                    f"  {sources[param]}: {common[param][1]}\n"
+                    f"  {fn}: {signature}"
+                )
+    return {param: dist for param, (dist, _) in common.items()}
+
+
+def parse_missing_param_values(args):
+    """Parses the ``--missing-param-values`` option into a list of
+    ``(pattern, value)`` tuples."""
+    out = []
+    for arg in args or []:
+        try:
+            pattern, value = arg.rsplit(":", 1)
+            value = float(value)
+        except ValueError:
+            raise ValueError(
+                f"Could not parse --missing-param-values argument {arg}; "
+                "format should be PARAM:VALUE"
+            )
+        out.append((pattern, value))
+    return out
+
+
+def fill_value_for(param, fixed_values):
+    """Returns the fixed value for the given parameter from the first matching
+    pattern in ``fixed_values``, or None if no pattern matches."""
+    for pattern, value in fixed_values:
+        if fnmatch.fnmatchcase(param, pattern):
+            return value
+    return None
 
 
 parser = ResultsArgumentParser(
@@ -139,6 +263,32 @@ parser.add_argument(
     "their evidences will be summed together.",
 )
 
+parser.add_argument(
+    "--fill-missing-params",
+    action="store_true",
+    default=False,
+    help="When combining multiple input files, write the union of the "
+    "parameters across all files rather than only the parameters common to "
+    "all files. Samples from a file that lacks a parameter have it filled "
+    "in with a random draw from the parameter's prior (read from the input "
+    "files' config files), unless a fixed value is given by "
+    "--missing-param-values. An error is raised if a parameter has "
+    "different priors in different files. Missing parameters that have no "
+    "prior and no fixed value are filled with NaN. If --parameters is given "
+    "explicitly (without '*'), only those parameters are written.",
+)
+parser.add_argument(
+    "--missing-param-values",
+    nargs="+",
+    default=None,
+    metavar="PARAM:VALUE",
+    help="Fixed values to use for parameters that are missing from an input "
+    "file, instead of drawing them from the prior. PARAM may be a shell-style "
+    "wildcard pattern, e.g., '*__amp*:0' sets every missing amplitude "
+    "parameter to zero. If a parameter matches multiple patterns, the first "
+    "match is used. Implies --fill-missing-params.",
+)
+
 opts = parser.parse_args()
 
 pycbc.init_logging(opts.verbose)
@@ -147,60 +297,133 @@ pycbc.init_logging(opts.verbose)
 if os.path.exists(opts.output_file) and not opts.force:
     raise OSError("output file already exists; use --force if you wish to overwrite.")
 
-# load the samples
-fps, params, labels, samples = results_from_cli(opts)
-if len(opts.input_file) == 1:
-    fps = [fps]
+fill_missing = opts.fill_missing_params or opts.missing_param_values is not None
+fixed_values = parse_missing_param_values(opts.missing_param_values)
+input_files = opts.input_file
 
-# convert samples to a dict in which the keys are the labels
-# also stack results if multiple files were provided
-if len(opts.input_file) > 1:
+# load the samples; file_samples will be a list of dictionaries (one per
+# input file) mapping output labels to sample arrays
+if fill_missing and len(input_files) > 1:
+    fps, params, labels, _ = results_from_cli(opts, load_samples=False)
+    params = list(params)
+    labels = dict(labels)
+    file_params = [set(fp[fp.samples_group].keys()) for fp in fps]
+    all_params = set.union(*file_params)
+    common_params = set.intersection(*file_params)
+    # figure out whether --parameters was given explicitly; if it was not (or
+    # if it included '*'), add the parameters that are not common to all files
+    preparser = argparse.ArgumentParser(add_help=False)
+    preparser.add_argument("--parameters", nargs="+", default=None)
+    explicit_params = preparser.parse_known_args()[0].parameters
+    if explicit_params is None or "*" in explicit_params:
+        extra = sorted(all_params - common_params - set(params))
+        params += extra
+        labels.update({p: p for p in extra})
+    # read the priors from all files, checking that they agree
+    priors = get_common_priors(fps, input_files)
+    file_samples = []
+    for fn, fp, fparams in zip(input_files, fps, file_params):
+        # get the base fields needed to compute every output parameter; any
+        # output parameter may be a function of fields that this file lacks
+        needed = set(FieldArray.parse_parameters(params, sorted(all_params)))
+        load = sorted(needed & fparams)
+        absent = sorted(needed - fparams)
+        # read the samples, applying any constraints
+        fopts = copy.copy(opts)
+        fopts.input_file = [fn]
+        fopts.parameters = load
+        _fp, _, _, fsamples = results_from_cli(fopts)
+        _fp.close()
+        nsamples = fsamples.size
+        # fill in the fields that this file does not have; a field is filled
+        # only once per file, so that every output parameter that depends on
+        # it sees the same value
+        fill = {}
+        draw_from_prior = {}
+        for f in absent:
+            value = fill_value_for(f, fixed_values)
+            if value is not None:
+                logging.info("%s: setting missing %s to %s", fn, f, value)
+                fill[f] = numpy.full(nsamples, value)
+            elif f in priors:
+                # group by distribution so that parameters that share a
+                # (joint) prior are drawn together
+                draw_from_prior.setdefault(id(priors[f]), []).append(f)
+            else:
+                warnings.warn(
+                    f"{fn} does not have parameter {f}, and no prior or "
+                    "fixed value was found for it; filling with NaN"
+                )
+                fill[f] = numpy.full(nsamples, numpy.nan)
+        for fields in draw_from_prior.values():
+            logging.info(
+                "%s: drawing missing %s from prior", fn, ", ".join(fields)
+            )
+            draw = priors[fields[0]].rvs(size=nsamples)
+            for f in fields:
+                fill[f] = numpy.asarray(draw[f], dtype=float)
+        if fill:
+            fsamples = fsamples.add_fields(
+                list(fill.values()), names=list(fill.keys())
+            )
+            # restore the static params, which are not persistent attributes
+            for sp, val in fp.static_params.items():
+                sp = format_attr(sp)
+                if sp not in fsamples.fieldnames:
+                    setattr(fsamples, sp, format_attr(val))
+        # compute the output parameters
+        file_samples.append({labels[p]: fsamples[p] for p in params})
+else:
+    if fill_missing:
+        warnings.warn(
+            "Specified --fill-missing-params/--missing-param-values with only "
+            "one input file. These options will have no effect."
+        )
+        fill_missing = False
+    fps, params, labels, samples = results_from_cli(opts)
+    if len(input_files) == 1:
+        fps = [fps]
+        samples = [samples]
+    file_samples = [{labels[p]: s[p] for p in params} for s in samples]
+
+# stack results if multiple files were provided
+if len(input_files) > 1:
+    out_params = list(file_samples[0].keys())
+    raw_samples = {
+        p: numpy.concatenate([s[p] for s in file_samples]) for p in out_params
+    }
     if opts.combine_via_sampling:
-        raw_samples = {
-            labels[p]: numpy.concatenate([s[p] for s in samples]) for p in params
-        }
         logz_list = []
         dlogz_list = []
-        len_list = []
-        raw_samps_list = []
+        len_list = [len(s[out_params[0]]) for s in file_samples]
         weights_list = []
-        for file in opts.input_file:
-            fp = loadfile(file, "r")
+        for fn, fp in zip(input_files, fps):
             # get evidence from each file if possible
             try:
                 logz, dlogz = fp.log_evidence
             except KeyError:
                 raise ValueError(
-                    f"Cannot combine evidences; file {file} "
+                    f"Cannot combine evidences; file {fn} "
                     "does not have a log_evidence attr"
                 )
             logz_list.append(logz)
             dlogz_list.append(dlogz)
-            # get samples from each file
-            file_samps = fp.read_samples(list(fp["samples"].keys()))
-            raw_samps_list.append(file_samps)
-            # get the number of samples from each file
-            len_list.append(len(file_samps))
         # compute sampling weights from evidences
         logz_net = logsumexp(logz_list)
         len_net = sum(len_list)
         out_size = min(len_list)
-        for i in range(len(opts.input_file)):
+        for i in range(len(input_files)):
             # weight each file's samples according to logz
             logwt = logz_list[i] - logz_net
-            weights_list.append(
-                [numpy.exp(logwt) / len_list[i] for j in range(len_list[i])]
-            )
+            weights_list.append(numpy.full(len_list[i], numpy.exp(logwt) / len_list[i]))
         # randomly sample indices from all samples
         weights = numpy.concatenate(weights_list)
         idx = numpy.random.choice(int(len_net), size=out_size, replace=True, p=weights)
         samples = {param: raw_samples[param][idx] for param in raw_samples}
     else:
-        samples = {
-            labels[p]: numpy.concatenate([s[p] for s in samples]) for p in params
-        }
+        samples = raw_samples
 else:
-    samples = {labels[p]: samples[p] for p in params}
+    samples = file_samples[0]
     if opts.combine_via_sampling:
         warnings.warn(
             "Specified combine_via_sampling with only one input "
@@ -244,7 +467,7 @@ skip_attrs = [
 ]
 # also skip evidence if multiple files are being combined; this will be handled
 # via sampling if specified
-if len(opts.input_file) > 1:
+if len(input_files) > 1:
     skip_attrs += ["log_evidence", "dlog_evidence"]
 
 # make sure attrs are the same between files...
@@ -258,6 +481,16 @@ for fp in fps:
             except KeyError:
                 out.attrs[key] = val
                 current_val = format_attr(out.attrs[key])
+
+# if filling in missing parameters, the variable params are the union of the
+# variable params of all of the files
+if fill_missing:
+    vparams = []
+    for fp in fps:
+        for p in map(format_attr, fp.attrs.get("variable_params", [])):
+            if p not in vparams:
+                vparams.append(p)
+    out.attrs["variable_params"] = vparams
 
 # store what parameters were renamed (if not already saved above)
 if not cat_params:
@@ -285,7 +518,7 @@ if not cat_params:
 
 # write combined evidence and dlog evidence if combining via sampling
 if opts.combine_via_sampling:
-    if len(opts.input_file) == 1:
+    if len(input_files) == 1:
         # there's only one file; just return what's in the input
         out.attrs["log_evidence"] = fps[0].log_evidence[0]
         out.attrs["dlog_evidence"] = fps[0].log_evidence[1]
@@ -295,7 +528,7 @@ if opts.combine_via_sampling:
         out.attrs["dlog_evidence"] = numpy.sqrt(sum([i**2 for i in dlogz_list]))
     else:
         # average the evidences; quadrature sum and scale the residuals
-        n = len(opts.input_file)
+        n = len(input_files)
         out.attrs["log_evidence"] = logsumexp(logz_list) - numpy.log(n)
         out.attrs["dlog_evidence"] = numpy.sqrt(sum([i**2 for i in dlogz_list])) / n
 
@@ -305,7 +538,7 @@ skip_groups = opts.skip_groups
 if skip_groups is not None and "all" in opts.skip_groups:
     skip_groups = [group for group in fp.keys() if group != fp.samples_group]
 # don't write the sampler info if more than one file was provided
-if len(opts.input_file) > 1:
+if len(input_files) > 1:
     if skip_groups is None:
         skip_groups = []
     skip_groups.append("sampler_info")
@@ -316,3 +549,4 @@ fp.copy_info(out, ignore=skip_groups)
 for fp in fps:
     fp.close()
 out.close()
+
